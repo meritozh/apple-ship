@@ -9,7 +9,6 @@ use crate::policy::Kind;
 pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     match config.kind {
         Kind::Gpui => stamp_gpui(root, config),
-        Kind::Tauri => stamp_tauri(root, config),
         Kind::Native => stamp_native(root, config),
     }
 }
@@ -17,50 +16,19 @@ pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
 fn stamp_gpui(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     let gpui = config.gpui()?;
     let mut changed = Vec::new();
-    let plist_path = root.join(&gpui.info_plist);
-    write_plist_versions(&plist_path, &config.version, config.build)?;
-    changed.push(plist_path);
-    let cargo = root.join("Cargo.toml");
-    if cargo.is_file() {
-        let text = fs::read_to_string(&cargo)?;
-        let updated = set_cargo_version(&text, &config.version)?;
-        if updated != text {
-            fs::write(&cargo, updated)?;
-            changed.push(cargo);
-        }
+    let cargo = root.join(&gpui.cargo_toml);
+    let text = fs::read_to_string(&cargo)
+        .with_context(|| format!("missing Cargo.toml at {}", cargo.display()))?;
+    let updated = set_cargo_version(&text, &config.version)?;
+    if updated != text {
+        fs::write(&cargo, updated)?;
+        changed.push(cargo);
     }
-    Ok(changed)
-}
-
-fn stamp_tauri(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
-    let tauri = config.tauri()?;
-    let mut changed = Vec::new();
-    for rel in [
-        format!("{}/tauri.conf.json", tauri.app_path),
-        format!("{}/tauri.conf.json5", tauri.app_path),
-    ] {
-        let path = root.join(&rel);
-        if path.is_file() {
-            set_json_version(&path, &config.version)?;
-            changed.push(path);
-            break;
-        }
-    }
-    if changed.is_empty() {
-        bail!("missing tauri.conf.json under {}", tauri.app_path);
-    }
-    let pkg = root.join("package.json");
-    if pkg.is_file() {
-        set_json_version(&pkg, &config.version)?;
-        changed.push(pkg);
-    }
-    let cargo = root.join(&tauri.app_path).join("Cargo.toml");
-    if cargo.is_file() {
-        let text = fs::read_to_string(&cargo)?;
-        let updated = set_cargo_version(&text, &config.version)?;
-        if updated != text {
-            fs::write(&cargo, updated)?;
-            changed.push(cargo);
+    if let Some(info_plist) = &gpui.info_plist {
+        let plist_path = root.join(info_plist);
+        if plist_path.is_file() {
+            write_plist_versions(&plist_path, &config.version, config.build)?;
+            changed.push(plist_path);
         }
     }
     Ok(changed)
@@ -82,7 +50,7 @@ fn stamp_native(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     Ok(vec![yml])
 }
 
-fn write_plist_versions(path: &Path, version: &str, build: u64) -> Result<()> {
+pub fn write_plist_versions(path: &Path, version: &str, build: u64) -> Result<()> {
     let mut value =
         plist::Value::from_file(path).with_context(|| format!("read {}", path.display()))?;
     let dict = value
@@ -92,10 +60,12 @@ fn write_plist_versions(path: &Path, version: &str, build: u64) -> Result<()> {
         "CFBundleShortVersionString".into(),
         plist::Value::String(version.to_string()),
     );
-    dict.insert(
-        "CFBundleVersion".into(),
-        plist::Value::String(build.to_string()),
-    );
+    if build > 0 {
+        dict.insert(
+            "CFBundleVersion".into(),
+            plist::Value::String(build.to_string()),
+        );
+    }
     value
         .to_file_xml(path)
         .with_context(|| format!("write {}", path.display()))?;
@@ -133,20 +103,6 @@ fn replace_in_section(text: &str, header: &str, key: &str, value: &str) -> Optio
     Some(out)
 }
 
-fn set_json_version(path: &Path, version: &str) -> Result<()> {
-    let text = fs::read_to_string(path)?;
-    let mut v: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("invalid JSON {}", path.display()))?;
-    let obj = v
-        .as_object_mut()
-        .with_context(|| format!("{} root is not an object", path.display()))?;
-    obj.insert("version".into(), serde_json::Value::String(version.into()));
-    let mut out = serde_json::to_string_pretty(&v)?;
-    out.push('\n');
-    fs::write(path, out)?;
-    Ok(())
-}
-
 fn set_yaml_scalar(text: &str, key: &str, value: &str) -> Result<String> {
     let needle = format!("{key}:");
     let mut found = false;
@@ -177,69 +133,11 @@ fn set_yaml_scalar(text: &str, key: &str, value: &str) -> Result<String> {
     Ok(out)
 }
 
-pub fn read_tauri_version(root: &Path, app_path: &str) -> Result<String> {
-    for name in ["tauri.conf.json", "tauri.conf.json5"] {
-        let path = root.join(app_path).join(name);
-        if path.is_file() {
-            let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)
-                .with_context(|| format!("invalid JSON {}", path.display()))?;
-            return v
-                .get("version")
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string())
-                .with_context(|| format!("{} missing version", path.display()));
-        }
-    }
-    bail!("missing tauri.conf.json under {app_path}")
-}
-
-pub fn read_project_yml_versions(path: &Path) -> Result<(String, u64)> {
-    let text = fs::read_to_string(path).with_context(|| format!("missing {}", path.display()))?;
-    let version =
-        yaml_value(&text, "MARKETING_VERSION").context("project.yml missing MARKETING_VERSION")?;
-    let build = yaml_value(&text, "CURRENT_PROJECT_VERSION")
-        .context("project.yml missing CURRENT_PROJECT_VERSION")?
-        .parse::<u64>()
-        .context("CURRENT_PROJECT_VERSION is not an integer")?;
-    Ok((version, build))
-}
-
-fn yaml_value(text: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}:");
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix(&prefix) {
-            let v = rest.trim().trim_matches('"');
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-pub fn read_plist_versions(path: &Path) -> Result<(String, u64)> {
-    let value = plist::Value::from_file(path)?;
-    let dict = value
-        .as_dictionary()
-        .context("Info.plist root is not a dict")?;
-    let version = dict
-        .get("CFBundleShortVersionString")
-        .and_then(|v| v.as_string())
-        .context("Info.plist missing CFBundleShortVersionString")?
-        .to_string();
-    let build = dict
-        .get("CFBundleVersion")
-        .and_then(|v| v.as_string())
-        .context("Info.plist missing CFBundleVersion")?
-        .parse::<u64>()
-        .context("CFBundleVersion is not an integer")?;
-    Ok((version, build))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::GpuiConfig;
+    use tempfile::tempdir;
 
     #[test]
     fn cargo_workspace_package_version() {
@@ -257,5 +155,36 @@ mod tests {
         let out = set_yaml_scalar(&out, "CURRENT_PROJECT_VERSION", "5").unwrap();
         assert!(out.contains("MARKETING_VERSION: \"1.1.3\""));
         assert!(out.contains("CURRENT_PROJECT_VERSION: \"5\""));
+    }
+
+    #[test]
+    fn stamp_gpui_works_without_info_plist() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            kind: Kind::Gpui,
+            team_id: String::new(),
+            bundle_id: "com.demo.app".into(),
+            product_name: "demo".into(),
+            version: "0.2.0".into(),
+            build: 1,
+            gpui: Some(GpuiConfig {
+                bin: "demo".into(),
+                package: None,
+                cargo_toml: "Cargo.toml".into(),
+                info_plist: None,
+                icon: None,
+                entitlements: None,
+            }),
+            native: None,
+        };
+        let changed = stamp(dir.path(), &cfg).unwrap();
+        assert_eq!(changed, vec![dir.path().join("Cargo.toml")]);
+        let updated = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+        assert!(updated.contains("version = \"0.2.0\""));
     }
 }

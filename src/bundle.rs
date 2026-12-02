@@ -8,11 +8,11 @@ use anyhow::{bail, Context, Result};
 use crate::config::{Config, NativeConfig};
 use crate::macos::{self, codesign_path, create_dmg, find_identity, notarize, staple};
 use crate::policy::{Channel, Kind};
+use crate::stamp;
 
 pub fn ship_developer_id(root: &Path, config: &Config) -> Result<PathBuf> {
     match config.kind {
         Kind::Gpui => ship_gpui(root, config),
-        Kind::Tauri => ship_tauri(root, config),
         Kind::Native => ship_native(root, config),
     }
 }
@@ -37,11 +37,10 @@ fn ship_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
     let out_dir = root.join("target/apple-ship");
     fs::create_dir_all(&out_dir)?;
     let app = out_dir.join(format!("{}.app", config.product_name));
-    assemble_gpui_app(root, config, &bin_path, &app)?;
+    let executable = assemble_gpui_app(root, config, &bin_path, &app)?;
 
     let identity = find_identity(Channel::DeveloperId, &config.team_id)?;
-    let entitlements = entitlements_path(root, gpui.entitlements.as_deref())?;
-    let executable = executable_name(&root.join(&gpui.info_plist))?;
+    let entitlements = entitlements_path(root, &out_dir, gpui.entitlements.as_deref())?;
     codesign_path(
         &identity,
         &app.join("Contents/MacOS").join(&executable),
@@ -58,7 +57,7 @@ fn ship_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
     Ok(dmg)
 }
 
-fn assemble_gpui_app(root: &Path, config: &Config, bin: &Path, dest: &Path) -> Result<()> {
+fn assemble_gpui_app(root: &Path, config: &Config, bin: &Path, dest: &Path) -> Result<String> {
     let gpui = config.gpui()?;
     if dest.exists() {
         fs::remove_dir_all(dest)?;
@@ -67,24 +66,103 @@ fn assemble_gpui_app(root: &Path, config: &Config, bin: &Path, dest: &Path) -> R
     let resources = dest.join("Contents/Resources");
     fs::create_dir_all(&macos)?;
     fs::create_dir_all(&resources)?;
-    let plist_src = root.join(&gpui.info_plist);
-    fs::copy(&plist_src, dest.join("Contents/Info.plist"))
-        .with_context(|| format!("copy {}", plist_src.display()))?;
-    let executable = executable_name(&plist_src)?;
+
+    let dest_plist = dest.join("Contents/Info.plist");
+    let icon_src = gpui
+        .icon
+        .as_ref()
+        .map(|rel| root.join(rel))
+        .filter(|p| p.is_file());
+
+    let executable = if let Some(info_plist) = &gpui.info_plist {
+        let plist_src = root.join(info_plist);
+        fs::copy(&plist_src, &dest_plist)
+            .with_context(|| format!("copy {}", plist_src.display()))?;
+        stamp::write_plist_versions(&dest_plist, &config.version, config.build)?;
+        executable_name(&dest_plist).unwrap_or_else(|_| gpui.bin.clone())
+    } else {
+        let icon_name = icon_src
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str());
+        write_generated_plist(&dest_plist, config, &gpui.bin, icon_name)?;
+        gpui.bin.clone()
+    };
+
     let dest_bin = macos.join(&executable);
     fs::copy(bin, &dest_bin)?;
     let mut perms = fs::metadata(&dest_bin)?.permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&dest_bin, perms)?;
+
     if let Some(icon) = &gpui.icon {
         let src = root.join(icon);
         if src.is_file() {
-            let name = icon_dest_name(&plist_src, &src);
+            let name = icon_dest_name(&dest_plist, &src);
             fs::copy(&src, resources.join(name))?;
         } else {
             eprintln!("warning: icon {} missing", src.display());
         }
     }
+    Ok(executable)
+}
+
+fn write_generated_plist(
+    dest: &Path,
+    config: &Config,
+    executable: &str,
+    icon_name: Option<&str>,
+) -> Result<()> {
+    let build_version = macos::env_nonempty("GITHUB_RUN_NUMBER")
+        .or_else(|| (config.build > 0).then(|| config.build.to_string()))
+        .unwrap_or_else(|| config.version.clone());
+
+    let mut dict = plist::Dictionary::new();
+    dict.insert(
+        "CFBundleIdentifier".into(),
+        plist::Value::String(config.bundle_id.clone()),
+    );
+    dict.insert(
+        "CFBundleName".into(),
+        plist::Value::String(config.product_name.clone()),
+    );
+    dict.insert(
+        "CFBundleDisplayName".into(),
+        plist::Value::String(config.product_name.clone()),
+    );
+    dict.insert(
+        "CFBundleExecutable".into(),
+        plist::Value::String(executable.to_string()),
+    );
+    dict.insert(
+        "CFBundleShortVersionString".into(),
+        plist::Value::String(config.version.clone()),
+    );
+    dict.insert(
+        "CFBundleVersion".into(),
+        plist::Value::String(build_version),
+    );
+    dict.insert(
+        "CFBundlePackageType".into(),
+        plist::Value::String("APPL".into()),
+    );
+    dict.insert(
+        "LSMinimumSystemVersion".into(),
+        plist::Value::String("13.0".into()),
+    );
+    dict.insert(
+        "NSHighResolutionCapable".into(),
+        plist::Value::Boolean(true),
+    );
+    if let Some(icon) = icon_name {
+        dict.insert(
+            "CFBundleIconFile".into(),
+            plist::Value::String(icon.to_string()),
+        );
+    }
+    plist::Value::Dictionary(dict)
+        .to_file_xml(dest)
+        .with_context(|| format!("write generated Info.plist {}", dest.display()))?;
     Ok(())
 }
 
@@ -118,7 +196,7 @@ fn icon_dest_name(plist_path: &Path, icon: &Path) -> String {
     }
 }
 
-fn entitlements_path(root: &Path, configured: Option<&str>) -> Result<PathBuf> {
+fn entitlements_path(root: &Path, out_dir: &Path, configured: Option<&str>) -> Result<PathBuf> {
     if let Some(rel) = configured {
         let path = root.join(rel);
         if path.is_file() {
@@ -126,42 +204,14 @@ fn entitlements_path(root: &Path, configured: Option<&str>) -> Result<PathBuf> {
         }
         bail!("entitlements file not found: {}", path.display());
     }
-    let path = root.join("packaging/developer-id.entitlements");
-    if path.is_file() {
-        return Ok(path);
+    let repo_entitlements = root.join("packaging/developer-id.entitlements");
+    if repo_entitlements.is_file() {
+        return Ok(repo_entitlements);
     }
-    fs::create_dir_all(path.parent().unwrap())?;
+    let path = out_dir.join("developer-id.entitlements");
+    fs::create_dir_all(out_dir)?;
     fs::write(&path, macos::default_entitlements())?;
     Ok(path)
-}
-
-fn ship_tauri(root: &Path, config: &Config) -> Result<PathBuf> {
-    let _ = config.tauri()?;
-    let status = tauri_build(root)?.status().context("tauri build")?;
-    if !status.success() {
-        bail!("tauri build --bundles dmg failed");
-    }
-    macos::newest_with_extension(&root.join("src-tauri"), "dmg")
-        .or_else(|_| macos::newest_with_extension(&root.join("target"), "dmg"))
-}
-
-fn tauri_build(root: &Path) -> Result<Command> {
-    let mut cmd;
-    if root.join("pnpm-lock.yaml").is_file() {
-        cmd = Command::new("pnpm");
-        cmd.args(["tauri", "build", "--bundles", "dmg"]);
-    } else if root.join("yarn.lock").is_file() {
-        cmd = Command::new("yarn");
-        cmd.args(["tauri", "build", "--bundles", "dmg"]);
-    } else if root.join("package-lock.json").is_file() {
-        cmd = Command::new("npm");
-        cmd.args(["run", "tauri", "--", "build", "--bundles", "dmg"]);
-    } else {
-        cmd = Command::new("cargo");
-        cmd.args(["tauri", "build", "--bundles", "dmg"]);
-    }
-    cmd.current_dir(root);
-    Ok(cmd)
 }
 
 fn ship_native(root: &Path, config: &Config) -> Result<PathBuf> {
@@ -272,7 +322,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn assembles_gpui_bundle_layout() {
+    fn assembles_gpui_bundle_with_existing_plist() {
         let dir = tempdir().unwrap();
         let plist = dir.path().join("Info.plist");
         fs::write(
@@ -293,22 +343,78 @@ mod tests {
             team_id: "N59353RP3W".into(),
             bundle_id: "com.demo.app".into(),
             product_name: "demo".into(),
-            version: "0.1.0".into(),
+            version: "0.3.0".into(),
             build: 1,
-            channels: Vec::new(),
             gpui: Some(GpuiConfig {
                 bin: "demo".into(),
                 package: None,
-                info_plist: "Info.plist".into(),
+                cargo_toml: "Cargo.toml".into(),
+                info_plist: Some("Info.plist".into()),
                 icon: None,
                 entitlements: None,
             }),
-            tauri: None,
             native: None,
         };
         let app = dir.path().join("demo.app");
-        assemble_gpui_app(dir.path(), &cfg, &bin, &app).unwrap();
+        let exec = assemble_gpui_app(dir.path(), &cfg, &bin, &app).unwrap();
+        assert_eq!(exec, "demo");
         assert!(app.join("Contents/MacOS/demo").is_file());
-        assert!(app.join("Contents/Info.plist").is_file());
+        let written = plist::Value::from_file(app.join("Contents/Info.plist")).unwrap();
+        let dict = written.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(|v| v.as_string()),
+            Some("0.3.0")
+        );
+    }
+
+    #[test]
+    fn assembles_gpui_bundle_generating_plist_when_missing() {
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("demo");
+        fs::write(&bin, b"fake").unwrap();
+        let icon = dir.path().join("AppIcon.icns");
+        fs::write(&icon, b"icns").unwrap();
+        let cfg = Config {
+            kind: Kind::Gpui,
+            team_id: "N59353RP3W".into(),
+            bundle_id: "com.demo.app".into(),
+            product_name: "demo".into(),
+            version: "1.4.2".into(),
+            build: 0,
+            gpui: Some(GpuiConfig {
+                bin: "demo".into(),
+                package: None,
+                cargo_toml: "Cargo.toml".into(),
+                info_plist: None,
+                icon: Some("AppIcon.icns".into()),
+                entitlements: None,
+            }),
+            native: None,
+        };
+        let app = dir.path().join("demo.app");
+        let exec = assemble_gpui_app(dir.path(), &cfg, &bin, &app).unwrap();
+        assert_eq!(exec, "demo");
+        assert!(app.join("Contents/MacOS/demo").is_file());
+        assert!(app.join("Contents/Resources/AppIcon.icns").is_file());
+        let written = plist::Value::from_file(app.join("Contents/Info.plist")).unwrap();
+        let dict = written.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("CFBundleIdentifier").and_then(|v| v.as_string()),
+            Some("com.demo.app")
+        );
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(|v| v.as_string()),
+            Some("1.4.2")
+        );
+        assert_eq!(
+            dict.get("CFBundleExecutable").and_then(|v| v.as_string()),
+            Some("demo")
+        );
+        assert_eq!(
+            dict.get("CFBundleIconFile").and_then(|v| v.as_string()),
+            Some("AppIcon")
+        );
     }
 }

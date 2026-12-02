@@ -1,16 +1,13 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::{Config, GpuiConfig, NativeConfig, TauriConfig};
-use crate::policy::{Channel, Kind};
+use crate::config::{Config, GpuiConfig, NativeConfig};
+use crate::policy::Kind;
 
 pub fn detect_kind(root: &Path) -> Result<Kind> {
     let mut kinds = Vec::new();
-    if has_tauri(root) {
-        kinds.push(Kind::Tauri);
-    }
     if has_native(root) {
         kinds.push(Kind::Native);
     }
@@ -20,11 +17,11 @@ pub fn detect_kind(root: &Path) -> Result<Kind> {
     match kinds.as_slice() {
         [kind] => Ok(*kind),
         [] => bail!(
-            "could not detect app kind in {}. Pass --kind gpui|tauri|native.",
+            "could not detect app kind in {}. Pass --kind gpui|native.",
             root.display()
         ),
         many => bail!(
-            "ambiguous app kind in {}: {}. Pass --kind gpui|tauri|native.",
+            "ambiguous app kind in {}: {}. Pass --kind gpui|native.",
             root.display(),
             many.iter()
                 .map(|k| k.as_str())
@@ -34,69 +31,11 @@ pub fn detect_kind(root: &Path) -> Result<Kind> {
     }
 }
 
-pub fn suggest_config(root: &Path, kind: Kind, team_id: &str) -> Result<Config> {
+pub fn resolve_config(root: &Path, kind: Kind, team_id: &str) -> Result<Config> {
     match kind {
-        Kind::Gpui => suggest_gpui(root, team_id),
-        Kind::Tauri => suggest_tauri(root, team_id),
-        Kind::Native => suggest_native(root, team_id),
+        Kind::Gpui => resolve_gpui(root, team_id),
+        Kind::Native => resolve_native(root, team_id),
     }
-}
-
-pub fn prepare_for_setup(
-    root: &Path,
-    existing: Option<Config>,
-    kind_override: Option<Kind>,
-    channel: Channel,
-    team_id: &str,
-) -> Result<Config> {
-    let mut cfg = match (existing, kind_override) {
-        (None, kind) => {
-            let kind = match kind {
-                Some(k) => k,
-                None => detect_kind(root)?,
-            };
-            suggest_config(root, kind, team_id)?
-        }
-        (Some(cfg), None) => {
-            if cfg.team_id != team_id {
-                bail!(
-                    "apple-ship.toml team_id is {} but this certificate is team {}",
-                    cfg.team_id,
-                    team_id
-                );
-            }
-            cfg
-        }
-        (Some(cfg), Some(kind)) => {
-            if cfg.team_id != team_id {
-                bail!(
-                    "apple-ship.toml team_id is {} but this certificate is team {}",
-                    cfg.team_id,
-                    team_id
-                );
-            }
-            if cfg.kind == kind {
-                cfg
-            } else {
-                let mut generated = suggest_config(root, kind, team_id)?;
-                generated.channels = cfg.channels;
-                generated
-            }
-        }
-    };
-    if !cfg.channels.contains(&channel) {
-        cfg.channels.push(channel);
-        cfg.channels.sort_by_key(|c| match c {
-            Channel::DeveloperId => 0,
-            Channel::AppStore => 1,
-        });
-    }
-    Ok(cfg)
-}
-
-fn has_tauri(root: &Path) -> bool {
-    root.join("src-tauri/tauri.conf.json").is_file()
-        || root.join("src-tauri/tauri.conf.json5").is_file()
 }
 
 fn has_native(root: &Path) -> bool {
@@ -146,9 +85,9 @@ fn skip_dir(name: &std::ffi::OsStr) -> bool {
         || name.to_str().is_some_and(|s| s.ends_with(".app"))
 }
 
-fn walk_cargo_tomls(root: &Path, depth: usize) -> Vec<std::path::PathBuf> {
+fn walk_cargo_tomls(root: &Path, depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    fn rec(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    fn rec(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if depth == 0 {
             return;
         }
@@ -169,78 +108,198 @@ fn walk_cargo_tomls(root: &Path, depth: usize) -> Vec<std::path::PathBuf> {
         }
     }
     rec(root, depth, &mut out);
+    out.sort();
     out
 }
 
-fn suggest_gpui(root: &Path, team_id: &str) -> Result<Config> {
-    let plist = find_info_plist(root)?;
-    let meta = read_plist_identity(root, &plist)?;
-    let bin = meta
-        .executable
-        .clone()
-        .unwrap_or_else(|| meta.product_name.clone());
-    let package = infer_package_name(root);
-    let icon = find_icns(root)?;
-    Ok(Config {
-        kind: Kind::Gpui,
-        team_id: team_id.to_string(),
-        bundle_id: meta.bundle_id,
-        product_name: meta.product_name,
-        version: meta.version,
-        build: meta.build,
-        channels: Vec::new(),
-        gpui: Some(GpuiConfig {
-            bin,
-            package,
-            info_plist: rel(root, &plist),
-            icon: icon.map(|p| rel(root, &p)),
-            entitlements: None,
-        }),
-        tauri: None,
-        native: None,
+struct CargoMeta {
+    package: Option<String>,
+    bin: String,
+    product_name: Option<String>,
+    bundle_id: Option<String>,
+    version: Option<String>,
+    version_manifest: PathBuf,
+}
+
+fn read_cargo_meta(root: &Path) -> Result<CargoMeta> {
+    let root_cargo = root.join("Cargo.toml");
+    let member_cargo = walk_cargo_tomls(root, 4)
+        .into_iter()
+        .find(|p| *p != root_cargo && cargo_mentions_gpui(p));
+
+    let app_cargo = match member_cargo {
+        Some(ref p) => p.clone(),
+        None if root_cargo.is_file() => root_cargo.clone(),
+        None => bail!("could not find Cargo.toml in {}", root.display()),
+    };
+
+    let app_text = fs::read_to_string(&app_cargo)
+        .with_context(|| format!("failed to read {}", app_cargo.display()))?;
+    let app_doc: toml::Value = toml::from_str(&app_text)
+        .with_context(|| format!("invalid Cargo.toml at {}", app_cargo.display()))?;
+
+    let root_doc: Option<toml::Value> = if root_cargo.is_file() {
+        let text = fs::read_to_string(&root_cargo)
+            .with_context(|| format!("failed to read {}", root_cargo.display()))?;
+        Some(
+            toml::from_str(&text)
+                .with_context(|| format!("invalid Cargo.toml at {}", root_cargo.display()))?,
+        )
+    } else {
+        None
+    };
+
+    let pkg_name = app_doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(|s| s.to_string());
+
+    let package = if app_cargo != root_cargo {
+        pkg_name.clone()
+    } else {
+        None
+    };
+
+    let bin = app_doc
+        .get("bin")
+        .and_then(|b| b.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|entry| entry.get("name"))
+        .and_then(|n| n.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| pkg_name.clone())
+        .or_else(|| {
+            root.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "app".to_string());
+
+    let ship_meta = app_doc
+        .get("package")
+        .and_then(|p| p.get("metadata"))
+        .and_then(|m| m.get("apple-ship"));
+    let product_name = ship_meta
+        .and_then(|m| m.get("product_name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let bundle_id = ship_meta
+        .and_then(|m| m.get("bundle_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let app_version = app_doc
+        .get("package")
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let root_workspace_version = root_doc
+        .as_ref()
+        .and_then(|d| d.get("workspace"))
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let root_pkg_version = root_doc
+        .as_ref()
+        .and_then(|d| d.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let (version, version_manifest) = if let Some(v) = app_version {
+        (Some(v), app_cargo.clone())
+    } else if let Some(v) = root_workspace_version {
+        (Some(v), root_cargo.clone())
+    } else if let Some(v) = root_pkg_version {
+        (Some(v), root_cargo.clone())
+    } else {
+        (None, app_cargo.clone())
+    };
+
+    Ok(CargoMeta {
+        package,
+        bin,
+        product_name,
+        bundle_id,
+        version,
+        version_manifest,
     })
 }
 
-fn suggest_tauri(root: &Path, team_id: &str) -> Result<Config> {
-    let conf_path = ["src-tauri/tauri.conf.json", "src-tauri/tauri.conf.json5"]
-        .into_iter()
-        .map(|p| root.join(p))
-        .find(|p| p.is_file())
-        .context("missing src-tauri/tauri.conf.json")?;
-    let text = fs::read_to_string(&conf_path)?;
-    let v: serde_json::Value = serde_json::from_str(&text).context("invalid tauri.conf.json")?;
-    let bundle_id = v
-        .get("identifier")
-        .and_then(|x| x.as_str())
-        .unwrap_or("com.example.app")
-        .to_string();
-    let product_name = v
-        .get("productName")
-        .and_then(|x| x.as_str())
-        .unwrap_or("App")
-        .to_string();
-    let version = v
-        .get("version")
-        .and_then(|x| x.as_str())
-        .unwrap_or("0.0.0")
-        .to_string();
+fn sanitize_bundle_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "app".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_gpui(root: &Path, team_id: &str) -> Result<Config> {
+    let cargo = read_cargo_meta(root)?;
+    let plist_path = find_info_plist_optional(root)?;
+    let plist_meta = match &plist_path {
+        Some(p) => Some(read_plist_identity(p)?),
+        None => None,
+    };
+
+    let bin = plist_meta
+        .as_ref()
+        .and_then(|m| m.executable.clone())
+        .unwrap_or_else(|| cargo.bin.clone());
+    let product_name = plist_meta
+        .as_ref()
+        .map(|m| m.product_name.clone())
+        .or(cargo.product_name)
+        .unwrap_or_else(|| cargo.bin.clone());
+    let bundle_id = plist_meta
+        .as_ref()
+        .map(|m| m.bundle_id.clone())
+        .or(cargo.bundle_id)
+        .unwrap_or_else(|| format!("com.{}.app", sanitize_bundle_component(&bin)));
+    let version = cargo
+        .version
+        .or_else(|| plist_meta.as_ref().map(|m| m.version.clone()))
+        .unwrap_or_else(|| "0.0.0".to_string());
+    let build = plist_meta.as_ref().map(|m| m.build).unwrap_or(0);
+    let icon = find_icns(root)?;
+    let entitlements = root.join("packaging/developer-id.entitlements");
+    let entitlements = entitlements.is_file().then(|| rel(root, &entitlements));
+
     Ok(Config {
-        kind: Kind::Tauri,
+        kind: Kind::Gpui,
         team_id: team_id.to_string(),
         bundle_id,
         product_name,
         version,
-        build: 0,
-        channels: Vec::new(),
-        gpui: None,
-        tauri: Some(TauriConfig {
-            app_path: "src-tauri".into(),
+        build,
+        gpui: Some(GpuiConfig {
+            bin,
+            package: cargo.package,
+            cargo_toml: rel(root, &cargo.version_manifest),
+            info_plist: plist_path.map(|p| rel(root, &p)),
+            icon: icon.map(|p| rel(root, &p)),
+            entitlements,
         }),
         native: None,
     })
 }
 
-fn suggest_native(root: &Path, team_id: &str) -> Result<Config> {
+fn resolve_native(root: &Path, team_id: &str) -> Result<Config> {
     let mut bundle_id = "com.example.app".to_string();
     let mut product_name = root
         .file_name()
@@ -303,9 +362,7 @@ fn suggest_native(root: &Path, team_id: &str) -> Result<Config> {
         product_name,
         version,
         build,
-        channels: Vec::new(),
         gpui: None,
-        tauri: None,
         native: Some(NativeConfig {
             project,
             workspace,
@@ -322,7 +379,7 @@ struct PlistMeta {
     build: u64,
 }
 
-fn read_plist_identity(root: &Path, plist_path: &Path) -> Result<PlistMeta> {
+fn read_plist_identity(plist_path: &Path) -> Result<PlistMeta> {
     let value = plist::Value::from_file(plist_path)
         .with_context(|| format!("invalid Info.plist {}", plist_path.display()))?;
     let dict = value
@@ -353,7 +410,6 @@ fn read_plist_identity(root: &Path, plist_path: &Path) -> Result<PlistMeta> {
         .and_then(|v| v.as_string())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let _ = root;
     Ok(PlistMeta {
         bundle_id,
         product_name,
@@ -363,15 +419,26 @@ fn read_plist_identity(root: &Path, plist_path: &Path) -> Result<PlistMeta> {
     })
 }
 
-fn find_info_plist(root: &Path) -> Result<std::path::PathBuf> {
+fn find_info_plist_optional(root: &Path) -> Result<Option<PathBuf>> {
     let mut found = Vec::new();
     collect_named(root, 5, "Info.plist", &mut found);
-    unique_source(root, "Info.plist", found)
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(Some(found.remove(0))),
+        _ => bail!(
+            "multiple Info.plist files found: {}",
+            found
+                .iter()
+                .map(|p| rel(root, p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
-fn find_icns(root: &Path) -> Result<Option<std::path::PathBuf>> {
+fn find_icns(root: &Path) -> Result<Option<PathBuf>> {
     let mut found = Vec::new();
-    fn rec(dir: &Path, depth: usize, found: &mut Vec<std::path::PathBuf>) {
+    fn rec(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
         if depth == 0 {
             return;
         }
@@ -396,7 +463,7 @@ fn find_icns(root: &Path) -> Result<Option<std::path::PathBuf>> {
         0 => Ok(None),
         1 => Ok(Some(found.remove(0))),
         _ => bail!(
-            "multiple .icns files: {}. Set [gpui].icon in apple-ship.toml",
+            "multiple .icns files found: {}",
             found
                 .iter()
                 .map(|p| rel(root, p))
@@ -406,8 +473,8 @@ fn find_icns(root: &Path) -> Result<Option<std::path::PathBuf>> {
     }
 }
 
-fn collect_named(root: &Path, depth: usize, filename: &str, found: &mut Vec<std::path::PathBuf>) {
-    fn rec(dir: &Path, depth: usize, filename: &str, found: &mut Vec<std::path::PathBuf>) {
+fn collect_named(root: &Path, depth: usize, filename: &str, found: &mut Vec<PathBuf>) {
+    fn rec(dir: &Path, depth: usize, filename: &str, found: &mut Vec<PathBuf>) {
         if depth == 0 {
             return;
         }
@@ -430,61 +497,7 @@ fn collect_named(root: &Path, depth: usize, filename: &str, found: &mut Vec<std:
     rec(root, depth, filename, found);
 }
 
-fn unique_source(
-    root: &Path,
-    label: &str,
-    found: Vec<std::path::PathBuf>,
-) -> Result<std::path::PathBuf> {
-    match found.as_slice() {
-        [] => bail!("could not find {label}"),
-        [one] => Ok(one.clone()),
-        _ => bail!(
-            "multiple {label} files: {}. Set the path in apple-ship.toml",
-            found
-                .iter()
-                .map(|p| rel(root, p))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
-
-fn infer_package_name(root: &Path) -> Option<String> {
-    for cargo in walk_cargo_tomls(root, 4) {
-        if cargo == root.join("Cargo.toml") {
-            continue;
-        }
-        if cargo_mentions_gpui(&cargo) {
-            if let Ok(text) = fs::read_to_string(&cargo) {
-                if let Some(name) = cargo_package_name(&text) {
-                    return Some(name);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn cargo_package_name(text: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-            continue;
-        }
-        if in_package {
-            if let Some(rest) = line.strip_prefix("name") {
-                if let Some(val) = rest.split('=').nth(1) {
-                    return Some(val.trim().trim_matches('"').to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn first_with_ext(root: &Path, ext: &str) -> Option<std::path::PathBuf> {
+fn first_with_ext(root: &Path, ext: &str) -> Option<PathBuf> {
     fs::read_dir(root)
         .ok()?
         .flatten()
@@ -528,26 +541,57 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn detects_tauri() {
-        let dir = tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("src-tauri")).unwrap();
-        fs::write(
-            dir.path().join("src-tauri/tauri.conf.json"),
-            r#"{"productName":"Climber","identifier":"com.gaowanqiu.climber"}"#,
-        )
-        .unwrap();
-        assert_eq!(detect_kind(dir.path()).unwrap(), Kind::Tauri);
-        let cfg = suggest_tauri(dir.path(), "N59353RP3W").unwrap();
-        assert_eq!(cfg.bundle_id, "com.gaowanqiu.climber");
-        assert_eq!(cfg.product_name, "Climber");
-    }
-
-    #[test]
-    fn detects_gpui_from_cargo_toml() {
+    fn detects_gpui_without_info_plist() {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\n\n[dependencies]\ngpui = \"0.2\"\n",
+            "[package]\nname = \"demo\"\nversion = \"1.2.3\"\n\n[dependencies]\ngpui = \"0.2\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_kind(dir.path()).unwrap(), Kind::Gpui);
+        let cfg = resolve_gpui(dir.path(), "N59353RP3W").unwrap();
+        assert_eq!(cfg.bundle_id, "com.demo.app");
+        assert_eq!(cfg.product_name, "demo");
+        assert_eq!(cfg.version, "1.2.3");
+        let gpui = cfg.gpui.unwrap();
+        assert_eq!(gpui.bin, "demo");
+        assert_eq!(gpui.package, None);
+        assert_eq!(gpui.cargo_toml, "Cargo.toml");
+        assert_eq!(gpui.info_plist, None);
+    }
+
+    #[test]
+    fn detects_gpui_workspace_version_from_root_cargo_toml() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/daggy-app\"]\n\n[workspace.package]\nversion = \"2.3.4\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("crates/daggy-app")).unwrap();
+        fs::write(
+            dir.path().join("crates/daggy-app/Cargo.toml"),
+            "[package]\nname = \"daggy-app\"\nversion.workspace = true\n\n[[bin]]\nname = \"daggy\"\n\n[dependencies]\ngpui = \"0.2\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_kind(dir.path()).unwrap(), Kind::Gpui);
+        let cfg = resolve_gpui(dir.path(), "N59353RP3W").unwrap();
+        assert_eq!(cfg.version, "2.3.4");
+        assert_eq!(cfg.product_name, "daggy");
+        assert_eq!(cfg.bundle_id, "com.daggy.app");
+        let gpui = cfg.gpui.unwrap();
+        assert_eq!(gpui.bin, "daggy");
+        assert_eq!(gpui.package.as_deref(), Some("daggy-app"));
+        assert_eq!(gpui.cargo_toml, "Cargo.toml");
+        assert_eq!(gpui.info_plist, None);
+    }
+
+    #[test]
+    fn prefers_cargo_toml_version_even_when_info_plist_exists() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.5.0\"\n\n[dependencies]\ngpui = \"0.2\"\n",
         )
         .unwrap();
         fs::write(
@@ -555,16 +599,18 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.demo.app</string>
-<key>CFBundleName</key><string>demo</string>
+<key>CFBundleIdentifier</key><string>com.custom.demo</string>
+<key>CFBundleName</key><string>DemoApp</string>
 <key>CFBundleExecutable</key><string>demo</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
 </dict></plist>"#,
         )
         .unwrap();
-        assert_eq!(detect_kind(dir.path()).unwrap(), Kind::Gpui);
-        let cfg = suggest_gpui(dir.path(), "N59353RP3W").unwrap();
-        assert_eq!(cfg.bundle_id, "com.demo.app");
-        assert_eq!(cfg.gpui.unwrap().bin, "demo");
+        let cfg = resolve_gpui(dir.path(), "N59353RP3W").unwrap();
+        assert_eq!(cfg.bundle_id, "com.custom.demo");
+        assert_eq!(cfg.product_name, "DemoApp");
+        assert_eq!(cfg.version, "0.5.0");
+        assert_eq!(cfg.gpui.unwrap().info_plist.as_deref(), Some("Info.plist"));
     }
 
     #[test]
@@ -572,7 +618,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\n\n[dependencies]\ngpui = \"0.2\"\n",
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n\n[dependencies]\ngpui = \"0.2\"\n",
         )
         .unwrap();
         let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -597,9 +643,12 @@ mod tests {
             plist.replace("com.demo.app", "com.bundle.app"),
         )
         .unwrap();
-        let cfg = suggest_gpui(dir.path(), "N59353RP3W").unwrap();
+        let cfg = resolve_gpui(dir.path(), "N59353RP3W").unwrap();
         assert_eq!(cfg.bundle_id, "com.demo.app");
-        assert_eq!(cfg.gpui.unwrap().info_plist, "crates/demo/Info.plist");
+        assert_eq!(
+            cfg.gpui.unwrap().info_plist.as_deref(),
+            Some("crates/demo/Info.plist")
+        );
     }
 
     #[test]
@@ -611,55 +660,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detect_kind(dir.path()).unwrap(), Kind::Native);
-        let cfg = suggest_native(dir.path(), "N59353RP3W").unwrap();
+        let cfg = resolve_native(dir.path(), "N59353RP3W").unwrap();
         assert_eq!(cfg.product_name, "Sotto");
         assert!(cfg.bundle_id.contains("sotto"));
     }
 
-    fn tauri_fixture() -> tempfile::TempDir {
+    #[test]
+    fn ambiguous_when_gpui_and_native_both_present() {
         let dir = tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("src-tauri")).unwrap();
         fs::write(
-            dir.path().join("src-tauri/tauri.conf.json"),
-            r#"{"productName":"Climber","identifier":"com.gaowanqiu.climber"}"#,
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\ngpui = \"0.2\"\n",
         )
         .unwrap();
-        dir
-    }
-
-    #[test]
-    fn setup_generates_toml_from_detect() {
-        let dir = tauri_fixture();
-        let cfg =
-            prepare_for_setup(dir.path(), None, None, Channel::DeveloperId, "N59353RP3W").unwrap();
-        assert_eq!(cfg.kind, Kind::Tauri);
-        assert_eq!(cfg.bundle_id, "com.gaowanqiu.climber");
-        assert_eq!(cfg.channels, vec![Channel::DeveloperId]);
-    }
-
-    #[test]
-    fn setup_updates_existing_channels() {
-        let dir = tauri_fixture();
-        let first =
-            prepare_for_setup(dir.path(), None, None, Channel::DeveloperId, "N59353RP3W").unwrap();
-        let second = prepare_for_setup(
-            dir.path(),
-            Some(first),
-            None,
-            Channel::AppStore,
-            "N59353RP3W",
-        )
-        .unwrap();
-        assert_eq!(second.kind, Kind::Tauri);
-        assert_eq!(
-            second.channels,
-            vec![Channel::DeveloperId, Channel::AppStore]
-        );
-    }
-
-    #[test]
-    fn setup_kind_override_skips_detect() {
-        let dir = tauri_fixture();
         fs::write(
             dir.path().join("project.yml"),
             "name: Sotto\noptions:\n  bundleIdPrefix: com.meritozh\n",
@@ -667,31 +680,5 @@ mod tests {
         .unwrap();
         let err = detect_kind(dir.path()).unwrap_err();
         assert!(err.to_string().contains("ambiguous"));
-        let cfg = prepare_for_setup(
-            dir.path(),
-            None,
-            Some(Kind::Tauri),
-            Channel::DeveloperId,
-            "N59353RP3W",
-        )
-        .unwrap();
-        assert_eq!(cfg.kind, Kind::Tauri);
-        assert_eq!(cfg.product_name, "Climber");
-    }
-
-    #[test]
-    fn setup_rejects_team_mismatch_on_update() {
-        let dir = tauri_fixture();
-        let first =
-            prepare_for_setup(dir.path(), None, None, Channel::DeveloperId, "N59353RP3W").unwrap();
-        let err = prepare_for_setup(
-            dir.path(),
-            Some(first),
-            None,
-            Channel::DeveloperId,
-            "AAAAAAAAAA",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("team"));
     }
 }

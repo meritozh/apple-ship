@@ -1,0 +1,50 @@
+name: Update Ship Workflow Dependencies
+
+on:
+  schedule:
+    # Run every 7 days (Mondays at 00:00 UTC)
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for GitHub Actions updates in src/workflow.rs
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/update-ship-deps.py
+
+      - name: Setup Rust toolchain
+        if: steps.check.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        if: steps.check.outputs.changed == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify tests and clippy
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Create Pull Request
+        if: steps.check.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: chore/update-ship-workflow-deps
+          delete-branch: true
+          commit-message: "chore: update ship workflow dependencies"
+          title: "chore: update ship workflow dependencies"
+          body: |
+            Automated weekly update of GitHub Actions versions embedded in `src/workflow.rs`:
+
+            ${{ steps.check.outputs.summary }}

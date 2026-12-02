@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::Path;
+
 use crate::policy::{Channel, Kind};
 
 fn default_channel(channels: &[Channel]) -> Channel {
@@ -8,16 +11,43 @@ fn default_channel(channels: &[Channel]) -> Channel {
     }
 }
 
+pub fn read_channels(path: &Path) -> Vec<Channel> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut channels = Vec::new();
+    let mut in_options = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "options:" {
+            in_options = true;
+            continue;
+        }
+        if in_options {
+            if let Some(opt) = trimmed.strip_prefix("- ") {
+                match opt.trim() {
+                    "developer-id" if !channels.contains(&Channel::DeveloperId) => {
+                        channels.push(Channel::DeveloperId);
+                    }
+                    "app-store" if !channels.contains(&Channel::AppStore) => {
+                        channels.push(Channel::AppStore);
+                    }
+                    _ => {}
+                }
+            } else if !trimmed.is_empty() {
+                in_options = false;
+            }
+        }
+    }
+    channels
+}
+
 pub fn render(kind: Kind, channels: &[Channel]) -> String {
     let toolchain = match kind {
         Kind::Gpui => GPUI_STEPS,
-        Kind::Tauri => TAURI_STEPS,
         Kind::Native => NATIVE_STEPS,
     };
-    let runner = match kind {
-        Kind::Native => "macos-15",
-        Kind::Gpui | Kind::Tauri => "macos-latest",
-    };
+    let runner = "macos-latest";
     let default = default_channel(channels);
     let secrets = SECRETS.replace(
         "github.event.inputs.channel || 'developer-id'",
@@ -26,7 +56,7 @@ pub fn render(kind: Kind, channels: &[Channel]) -> String {
     format!(
         "{header}{secrets}    runs-on: {runner}\n{toolchain}{footer}",
         header = header(channels),
-        footer = footer(channels),
+        footer = footer(kind, channels),
     )
 }
 
@@ -66,7 +96,8 @@ jobs:
     )
 }
 
-fn footer(channels: &[Channel]) -> String {
+fn footer(kind: Kind, channels: &[Channel]) -> String {
+    let core = FOOTER_CORE.replace("__KIND__", kind.as_str());
     let release = if channels.contains(&Channel::DeveloperId) {
         r#"      - name: GitHub Release
         if: startsWith(github.ref, 'refs/tags/') && env.CHANNEL == 'developer-id'
@@ -79,7 +110,7 @@ fn footer(channels: &[Channel]) -> String {
     } else {
         ""
     };
-    format!("{FOOTER_CORE}{release}")
+    format!("{core}{release}")
 }
 
 const SECRETS: &str = r#"    environment: release
@@ -100,7 +131,7 @@ const SECRETS: &str = r#"    environment: release
 "#;
 
 const GPUI_STEPS: &str = r#"    steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Metal toolchain
@@ -109,39 +140,20 @@ const GPUI_STEPS: &str = r#"    steps:
         run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
 "#;
 
-const TAURI_STEPS: &str = r#"    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Install apple-ship
-        run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
-"#;
-
 const NATIVE_STEPS: &str = r#"    steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "26"
+          xcode-version: "latest-stable"
       - name: Install apple-ship
         run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
 "#;
 
 const FOOTER_CORE: &str = r#"      - name: Ship
         id: ship
-        run: apple-ship ci --channel "$CHANNEL"
+        run: apple-ship ci --channel "$CHANNEL" --kind __KIND__
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-${{ env.CHANNEL }}
           path: ${{ steps.ship.outputs.artifact }}
@@ -151,12 +163,15 @@ const FOOTER_CORE: &str = r#"      - name: Ship
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn gpui_developer_id_workflow() {
         let yaml = render(Kind::Gpui, &[Channel::DeveloperId]);
         assert!(yaml.contains("environment: release"));
-        assert!(yaml.contains("apple-ship ci --channel"));
+        assert!(yaml.contains("apple-ship ci --channel \"$CHANNEL\" --kind gpui"));
+        assert!(yaml.contains("actions/checkout@v7"));
+        assert!(yaml.contains("actions/upload-artifact@v7"));
         assert!(yaml.contains("Metal toolchain"));
         assert!(yaml.contains("workflow_dispatch"));
         assert!(yaml.contains("- developer-id"));
@@ -183,15 +198,23 @@ mod tests {
     }
 
     #[test]
-    fn native_pins_xcode_26() {
+    fn native_uses_latest_macos_and_xcode() {
         let yaml = render(Kind::Native, &[Channel::DeveloperId]);
-        assert!(yaml.contains("macos-15"));
-        assert!(yaml.contains("xcode-version: \"26\""));
+        assert!(yaml.contains("runs-on: macos-latest"));
+        assert!(yaml.contains("maxim-lobanov/setup-xcode@v1"));
+        assert!(yaml.contains("xcode-version: \"latest-stable\""));
+        assert!(yaml.contains("apple-ship ci --channel \"$CHANNEL\" --kind native"));
     }
 
     #[test]
-    fn tauri_installs_frontend() {
-        let yaml = render(Kind::Tauri, &[Channel::DeveloperId]);
-        assert!(yaml.contains("pnpm install --frozen-lockfile"));
+    fn reads_existing_channels_from_rendered_workflow() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("macos-ship.yml");
+        let yaml = render(Kind::Gpui, &[Channel::DeveloperId, Channel::AppStore]);
+        fs::write(&path, yaml).unwrap();
+        assert_eq!(
+            read_channels(&path),
+            vec![Channel::DeveloperId, Channel::AppStore]
+        );
     }
 }

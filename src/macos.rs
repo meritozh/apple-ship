@@ -13,9 +13,7 @@ pub fn env_nonempty(key: &str) -> Option<String> {
 
 pub fn require_github_actions() -> Result<()> {
     if env_nonempty("GITHUB_ACTIONS").as_deref() != Some("true") {
-        bail!(
-            "apple-ship ci only runs on GitHub Actions. From your machine, use `apple-ship ship --channel ...`."
-        );
+        bail!("apple-ship ci only runs on GitHub Actions.");
     }
     Ok(())
 }
@@ -287,37 +285,6 @@ fn run_allow_fail(cmd: &str, args: &[&str]) -> Result<()> {
 
 fn looks_secret(arg: &str) -> bool {
     arg.len() > 24 && !arg.starts_with('-') && !arg.contains('/') && !arg.contains('.')
-}
-
-pub fn newest_with_extension(root: &Path, ext: &str) -> Result<PathBuf> {
-    let mut matches = Vec::new();
-    fn rec(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            if name == ".git" || name == "node_modules" {
-                continue;
-            }
-            if path.is_dir() {
-                rec(&path, ext, out);
-            } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
-                out.push(path);
-            }
-        }
-    }
-    rec(root, ext, &mut matches);
-    matches.sort_by_key(|p| {
-        fs::metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    });
-    matches
-        .pop()
-        .with_context(|| format!("no .{ext} found under {}", root.display()))
 }
 
 pub fn default_entitlements() -> &'static str {

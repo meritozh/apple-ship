@@ -3,73 +3,43 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::{self, CONFIG_FILE};
+use crate::config;
+use crate::detect;
 use crate::policy::Kind;
 use crate::stamp;
 use crate::version::{self, SemVer};
 
-pub fn run(spec: &str) -> Result<()> {
+pub fn run(spec: &str, kind: Option<Kind>) -> Result<()> {
     let cwd = env::current_dir()?;
-    let mut located = config::load(&cwd)?;
-    require_clean(&located.root)?;
+    let root = config::find_root(&cwd)?;
+    require_clean(&root)?;
 
-    hydrate_version(&located.root, &mut located.config)?;
-    let current = SemVer::parse(&located.config.version)?;
+    let kind = match kind {
+        Some(k) => k,
+        None => detect::detect_kind(&root)?,
+    };
+    let mut cfg = detect::resolve_config(&root, kind, "")?;
+    let current = SemVer::parse(&cfg.version)?;
     let next = current.bump(version::parse_spec(spec)?)?;
-    located.config.version = next.to_string();
-    located.config.build += 1;
+    cfg.version = next.to_string();
+    cfg.build += 1;
 
-    let mut changed = stamp::stamp(&located.root, &located.config)?;
-    config::save(&located.root, &located.config)?;
-    changed.push(located.root.join(CONFIG_FILE));
+    let changed = stamp::stamp(&root, &cfg)?;
+    if changed.is_empty() {
+        bail!("no version files were updated");
+    }
 
     let tag = format!("v{next}");
     for path in &changed {
-        let rel = path.strip_prefix(&located.root).unwrap_or(path);
-        git(&located.root, &["add", "--", &rel.to_string_lossy()])?;
+        let rel = path.strip_prefix(&root).unwrap_or(path);
+        git(&root, &["add", "--", &rel.to_string_lossy()])?;
     }
-    git(&located.root, &["commit", "-m", &format!("Release {tag}")])?;
-    git(&located.root, &["tag", &tag])?;
-    git(&located.root, &["push", "origin", "HEAD"])?;
-    git(&located.root, &["push", "origin", &tag])?;
-    println!("released  {tag}  (build {})", located.config.build);
+    git(&root, &["commit", "-m", &format!("Release {tag}")])?;
+    git(&root, &["tag", &tag])?;
+    git(&root, &["push", "origin", "HEAD"])?;
+    git(&root, &["push", "origin", &tag])?;
+    println!("released  {tag}  (build {})", cfg.build);
     println!("next      GitHub Actions macOS Ship should start on tag {tag}");
-    Ok(())
-}
-
-fn hydrate_version(root: &std::path::Path, cfg: &mut crate::config::Config) -> Result<()> {
-    if cfg.version != "0.0.0" && cfg.build != 0 {
-        return Ok(());
-    }
-    match cfg.kind {
-        Kind::Gpui => {
-            let gpui = cfg.gpui()?;
-            let (version, build) = stamp::read_plist_versions(&root.join(&gpui.info_plist))?;
-            if cfg.version == "0.0.0" {
-                cfg.version = version;
-            }
-            if cfg.build == 0 {
-                cfg.build = build;
-            }
-        }
-        Kind::Tauri => {
-            let tauri = cfg.tauri()?;
-            if cfg.version == "0.0.0" {
-                cfg.version = stamp::read_tauri_version(root, &tauri.app_path)?;
-            }
-        }
-        Kind::Native => {
-            if cfg.version == "0.0.0" || cfg.build == 0 {
-                let (version, build) = stamp::read_project_yml_versions(&root.join("project.yml"))?;
-                if cfg.version == "0.0.0" {
-                    cfg.version = version;
-                }
-                if cfg.build == 0 {
-                    cfg.build = build;
-                }
-            }
-        }
-    }
     Ok(())
 }
 
