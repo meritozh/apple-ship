@@ -3,11 +3,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::{Config, GpuiConfig, NativeConfig};
+use crate::config::{Config, GpuiConfig, NativeConfig, NshConfig};
 use crate::policy::Kind;
 
 pub fn detect_kind(root: &Path) -> Result<Kind> {
     let mut kinds = Vec::new();
+    if has_nsh(root) {
+        kinds.push(Kind::Nsh);
+    }
     if has_native(root) {
         kinds.push(Kind::Native);
     }
@@ -17,11 +20,11 @@ pub fn detect_kind(root: &Path) -> Result<Kind> {
     match kinds.as_slice() {
         [kind] => Ok(*kind),
         [] => bail!(
-            "could not detect app kind in {}. Pass --kind gpui|native.",
+            "could not detect app kind in {}. Pass --kind gpui|nsh|native.",
             root.display()
         ),
         many => bail!(
-            "ambiguous app kind in {}: {}. Pass --kind gpui|native.",
+            "ambiguous app kind in {}: {}. Pass --kind gpui|nsh|native.",
             root.display(),
             many.iter()
                 .map(|k| k.as_str())
@@ -34,8 +37,35 @@ pub fn detect_kind(root: &Path) -> Result<Kind> {
 pub fn resolve_config(root: &Path, kind: Kind, team_id: &str) -> Result<Config> {
     match kind {
         Kind::Gpui => resolve_gpui(root, team_id),
+        Kind::Nsh => resolve_nsh(root, team_id),
         Kind::Native => resolve_native(root, team_id),
     }
+}
+
+fn has_nsh(root: &Path) -> bool {
+    if root.join("nsh.json").is_file() {
+        return true;
+    }
+    cargo_mentions_nsh(&root.join("Cargo.toml"))
+        || walk_cargo_tomls(root, 3)
+            .iter()
+            .any(|p| cargo_mentions_nsh(p))
+}
+
+fn cargo_mentions_nsh(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|text| {
+            text.lines().any(|line| {
+                let line = line.trim();
+                !line.starts_with('#')
+                    && (line.starts_with("nsh-core")
+                        || line.starts_with("nsh-base")
+                        || line.starts_with("nsh-app")
+                        || line.starts_with("nsh =")
+                        || line.contains("nsh-core ="))
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn has_native(root: &Path) -> bool {
@@ -295,8 +325,104 @@ fn resolve_gpui(root: &Path, team_id: &str) -> Result<Config> {
             icon: icon.map(|p| rel(root, &p)),
             entitlements,
         }),
+        nsh: None,
         native: None,
     })
+}
+
+fn resolve_nsh(root: &Path, team_id: &str) -> Result<Config> {
+    let nsh_json_path = root.join("nsh.json");
+    let nsh_json: Option<serde_json::Value> = if nsh_json_path.is_file() {
+        let text = fs::read_to_string(&nsh_json_path)
+            .with_context(|| format!("failed to read {}", nsh_json_path.display()))?;
+        Some(
+            serde_json::from_str(&text)
+                .with_context(|| format!("invalid nsh.json at {}", nsh_json_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    let rust_root = nsh_json
+        .as_ref()
+        .and_then(|v| v.get("rust"))
+        .and_then(|v| v.as_str())
+        .map(|s| root.join(s))
+        .unwrap_or_else(|| root.to_path_buf());
+
+    let cargo_meta = read_cargo_meta_optional(&rust_root, root)?;
+
+    let product_name = nsh_json
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| cargo_meta.as_ref().and_then(|c| c.product_name.clone()))
+        .or_else(|| cargo_meta.as_ref().map(|c| c.bin.clone()))
+        .or_else(|| {
+            root.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "App".to_string());
+
+    let bundle_id = nsh_json
+        .as_ref()
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| cargo_meta.as_ref().and_then(|c| c.bundle_id.clone()))
+        .unwrap_or_else(|| format!("com.{}.app", sanitize_bundle_component(&product_name)));
+
+    let version = cargo_meta
+        .as_ref()
+        .and_then(|c| c.version.clone())
+        .or_else(|| {
+            nsh_json
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "0.0.0".to_string());
+
+    let build = nsh_json
+        .as_ref()
+        .and_then(|v| v.get("build"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let entitlements = root.join("packaging/developer-id.entitlements");
+    let entitlements = entitlements.is_file().then(|| rel(root, &entitlements));
+
+    Ok(Config {
+        kind: Kind::Nsh,
+        team_id: team_id.to_string(),
+        bundle_id,
+        product_name,
+        version,
+        build,
+        gpui: None,
+        nsh: Some(NshConfig {
+            nsh_json: nsh_json_path.is_file().then(|| rel(root, &nsh_json_path)),
+            cargo_toml: cargo_meta
+                .as_ref()
+                .filter(|c| c.version.is_some())
+                .map(|c| rel(root, &c.version_manifest)),
+            entitlements,
+        }),
+        native: None,
+    })
+}
+
+fn read_cargo_meta_optional(rust_root: &Path, repo_root: &Path) -> Result<Option<CargoMeta>> {
+    if rust_root.join("Cargo.toml").is_file() {
+        return Ok(Some(read_cargo_meta(rust_root)?));
+    }
+    if rust_root != repo_root && repo_root.join("Cargo.toml").is_file() {
+        return Ok(Some(read_cargo_meta(repo_root)?));
+    }
+    Ok(None)
 }
 
 fn resolve_native(root: &Path, team_id: &str) -> Result<Config> {
@@ -363,6 +489,7 @@ fn resolve_native(root: &Path, team_id: &str) -> Result<Config> {
         version,
         build,
         gpui: None,
+        nsh: None,
         native: Some(NativeConfig {
             project,
             workspace,
@@ -663,6 +790,46 @@ mod tests {
         let cfg = resolve_native(dir.path(), "N59353RP3W").unwrap();
         assert_eq!(cfg.product_name, "Sotto");
         assert!(cfg.bundle_id.contains("sotto"));
+    }
+
+    #[test]
+    fn detects_nsh_from_nsh_json_and_cargo_toml() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            r#"{"name":"MyNshApp","id":"com.example.nsh","version":"0.1.0","build":3,"rust":"."}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"my-nsh\"\nversion = \"0.2.0\"\n\n[dependencies]\nnsh-core = \"0.7\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_kind(dir.path()).unwrap(), Kind::Nsh);
+        let cfg = resolve_nsh(dir.path(), "N59353RP3W").unwrap();
+        assert_eq!(cfg.product_name, "MyNshApp");
+        assert_eq!(cfg.bundle_id, "com.example.nsh");
+        assert_eq!(cfg.version, "0.2.0");
+        assert_eq!(cfg.build, 3);
+        let nsh = cfg.nsh.unwrap();
+        assert_eq!(nsh.nsh_json.as_deref(), Some("nsh.json"));
+        assert_eq!(nsh.cargo_toml.as_deref(), Some("Cargo.toml"));
+    }
+
+    #[test]
+    fn detects_nsh_from_nsh_json_only() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            r#"{"name":"TsxApp","id":"com.example.tsx","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_kind(dir.path()).unwrap(), Kind::Nsh);
+        let cfg = resolve_nsh(dir.path(), "N59353RP3W").unwrap();
+        assert_eq!(cfg.product_name, "TsxApp");
+        assert_eq!(cfg.bundle_id, "com.example.tsx");
+        assert_eq!(cfg.version, "1.0.0");
+        assert_eq!(cfg.nsh.unwrap().cargo_toml, None);
     }
 
     #[test]

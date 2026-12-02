@@ -2,7 +2,7 @@
 name = "apple-ship"
 version = "0.1.0"
 edition = "2021"
-description = "Ship macOS GPUI and native apps from GitHub Actions"
+description = "Ship macOS GPUI, NSH, and native apps from GitHub Actions"
 license = "MIT"
 repository = "https://github.com/meritozh/apple-ship"
 publish = false

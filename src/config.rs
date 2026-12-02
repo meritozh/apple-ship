@@ -16,6 +16,7 @@ pub struct Config {
     pub version: String,
     pub build: u64,
     pub gpui: Option<GpuiConfig>,
+    pub nsh: Option<NshConfig>,
     pub native: Option<NativeConfig>,
 }
 
@@ -26,6 +27,13 @@ pub struct GpuiConfig {
     pub cargo_toml: String,
     pub info_plist: Option<String>,
     pub icon: Option<String>,
+    pub entitlements: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NshConfig {
+    pub nsh_json: Option<String>,
+    pub cargo_toml: Option<String>,
     pub entitlements: Option<String>,
 }
 
@@ -54,6 +62,12 @@ impl Config {
         self.gpui
             .as_ref()
             .context("missing GPUI configuration for kind = \"gpui\"")
+    }
+
+    pub fn nsh(&self) -> Result<&NshConfig> {
+        self.nsh
+            .as_ref()
+            .context("missing NSH configuration for kind = \"nsh\"")
     }
 
     pub fn native(&self) -> Result<&NativeConfig> {

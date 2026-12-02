@@ -9,8 +9,54 @@ use crate::policy::Kind;
 pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     match config.kind {
         Kind::Gpui => stamp_gpui(root, config),
+        Kind::Nsh => stamp_nsh(root, config),
         Kind::Native => stamp_native(root, config),
     }
+}
+
+fn stamp_nsh(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
+    let nsh = config.nsh()?;
+    let mut changed = Vec::new();
+    if let Some(rel) = &nsh.cargo_toml {
+        let cargo = root.join(rel);
+        if cargo.is_file() {
+            let text = fs::read_to_string(&cargo)
+                .with_context(|| format!("missing Cargo.toml at {}", cargo.display()))?;
+            let updated = set_cargo_version(&text, &config.version)?;
+            if updated != text {
+                fs::write(&cargo, updated)?;
+                changed.push(cargo);
+            }
+        }
+    }
+    if let Some(rel) = &nsh.nsh_json {
+        let path = root.join(rel);
+        if path.is_file() {
+            set_nsh_json_version(&path, &config.version, config.build)?;
+            changed.push(path);
+        }
+    }
+    if changed.is_empty() {
+        bail!("NSH version stamping requires Cargo.toml or nsh.json");
+    }
+    Ok(changed)
+}
+
+fn set_nsh_json_version(path: &Path, version: &str, build: u64) -> Result<()> {
+    let text = fs::read_to_string(path)?;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("invalid JSON {}", path.display()))?;
+    let obj = v
+        .as_object_mut()
+        .with_context(|| format!("{} root is not an object", path.display()))?;
+    obj.insert("version".into(), serde_json::Value::String(version.into()));
+    if obj.contains_key("build") || build > 0 {
+        obj.insert("build".into(), serde_json::Value::Number(build.into()));
+    }
+    let mut out = serde_json::to_string_pretty(&v)?;
+    out.push('\n');
+    fs::write(path, out)?;
+    Ok(())
 }
 
 fn stamp_gpui(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
@@ -136,7 +182,7 @@ fn set_yaml_scalar(text: &str, key: &str, value: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::GpuiConfig;
+    use crate::config::{GpuiConfig, NshConfig};
     use tempfile::tempdir;
 
     #[test]
@@ -180,11 +226,51 @@ mod tests {
                 icon: None,
                 entitlements: None,
             }),
+            nsh: None,
             native: None,
         };
         let changed = stamp(dir.path(), &cfg).unwrap();
         assert_eq!(changed, vec![dir.path().join("Cargo.toml")]);
         let updated = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
         assert!(updated.contains("version = \"0.2.0\""));
+    }
+
+    #[test]
+    fn stamp_nsh_updates_cargo_toml_and_nsh_json() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"my-nsh\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            "{\"name\":\"MyNsh\",\"id\":\"com.example.nsh\",\"version\":\"0.1.0\",\"build\":1}\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            kind: Kind::Nsh,
+            team_id: String::new(),
+            bundle_id: "com.example.nsh".into(),
+            product_name: "MyNsh".into(),
+            version: "0.2.0".into(),
+            build: 2,
+            gpui: None,
+            nsh: Some(NshConfig {
+                nsh_json: Some("nsh.json".into()),
+                cargo_toml: Some("Cargo.toml".into()),
+                entitlements: None,
+            }),
+            native: None,
+        };
+        let changed = stamp(dir.path(), &cfg).unwrap();
+        assert_eq!(changed.len(), 2);
+        let cargo = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+        assert!(cargo.contains("version = \"0.2.0\""));
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("nsh.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["version"], "0.2.0");
+        assert_eq!(json["build"], 2);
     }
 }

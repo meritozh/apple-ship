@@ -1,8 +1,8 @@
 # apple-ship
 
-One command to configure GitHub Actions CI for shipping a macOS **GPUI** or
-**native Xcode** app. Run it **in the app repository**, not as install-time
-setup for this tool.
+One command to configure GitHub Actions CI for shipping a macOS **GPUI**,
+**NSH**, or **native Xcode** app. Run it **in the app repository**, not as
+install-time setup for this tool.
 
 Packaging never runs on your laptop. `setup` writes the workflow and GitHub
 secrets; `ci` runs only on a `macos-*` runner. No `apple-ship.toml` or
@@ -32,7 +32,7 @@ which certificate is required:
 A file that does not contain that certificate is an error. Passwords are
 prompted on a TTY (hidden). Non-TTY: `--password-stdin`.
 
-Kind is auto-detected from the repository. Pass `--kind gpui|native` to skip
+Kind is auto-detected from the repository. Pass `--kind gpui|nsh|native` to skip
 detection.
 
 `setup` writes `.github/workflows/macos-ship.yml` (a thin caller referencing

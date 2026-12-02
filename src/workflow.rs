@@ -120,6 +120,13 @@ mod tests {
     }
 
     #[test]
+    fn nsh_passes_kind_nsh() {
+        let yaml = render(Kind::Nsh, &[Channel::DeveloperId]);
+        assert!(yaml.contains(REUSABLE_WORKFLOW));
+        assert!(yaml.contains("kind: nsh"));
+    }
+
+    #[test]
     fn native_passes_kind_native() {
         let yaml = render(Kind::Native, &[Channel::DeveloperId]);
         assert!(yaml.contains(REUSABLE_WORKFLOW));

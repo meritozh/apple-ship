@@ -13,8 +13,91 @@ use crate::stamp;
 pub fn ship_developer_id(root: &Path, config: &Config) -> Result<PathBuf> {
     match config.kind {
         Kind::Gpui => ship_gpui(root, config),
+        Kind::Nsh => ship_nsh(root, config),
         Kind::Native => ship_native(root, config),
     }
+}
+
+fn ship_nsh(root: &Path, config: &Config) -> Result<PathBuf> {
+    let nsh = config.nsh()?;
+    let out_dir = root.join("target/apple-ship");
+    let nsh_out = out_dir.join("nsh-out");
+    if nsh_out.exists() {
+        fs::remove_dir_all(&nsh_out)?;
+    }
+    fs::create_dir_all(&nsh_out)?;
+
+    let status = Command::new("nsh")
+        .args(["package", "--target", "macos", "--out"])
+        .arg(&nsh_out)
+        .current_dir(root)
+        .status()
+        .context("nsh package --target macos")?;
+    if !status.success() {
+        bail!("nsh package --target macos failed");
+    }
+
+    let app = find_app_recursive(&nsh_out)
+        .or_else(|_| find_app_recursive(&root.join(".nsh/out")))
+        .or_else(|_| find_app_recursive(&root.join("dist")))?;
+
+    let plist_path = app.join("Contents/Info.plist");
+    if plist_path.is_file() {
+        stamp::write_plist_versions(&plist_path, &config.version, config.build)?;
+    }
+
+    let identity = find_identity(Channel::DeveloperId, &config.team_id)?;
+    let entitlements = entitlements_path(root, &out_dir, nsh.entitlements.as_deref())?;
+
+    let frameworks_dir = app.join("Contents/Frameworks");
+    if frameworks_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&frameworks_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str());
+                if matches!(ext, Some("framework" | "dylib" | "so")) {
+                    codesign_path(&identity, &path, None, true)?;
+                }
+            }
+        }
+    }
+
+    if let Ok(executable) = executable_name(&plist_path) {
+        let bin_path = app.join("Contents/MacOS").join(&executable);
+        if bin_path.is_file() {
+            codesign_path(&identity, &bin_path, Some(&entitlements), true)?;
+        }
+    }
+    codesign_path(&identity, &app, Some(&entitlements), true)?;
+
+    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
+    create_dmg(&app, &dmg, &config.product_name)?;
+    codesign_path(&identity, &dmg, None, false)?;
+    notarize(&dmg, &config.team_id)?;
+    staple(&dmg)?;
+    Ok(dmg)
+}
+
+fn find_app_recursive(dir: &Path) -> Result<PathBuf> {
+    fn rec(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("app") {
+                out.push(path);
+            } else if path.is_dir() {
+                rec(&path, out);
+            }
+        }
+    }
+    let mut apps = Vec::new();
+    rec(dir, &mut apps);
+    apps.sort();
+    apps.into_iter()
+        .next()
+        .with_context(|| format!("nsh package produced no .app under {}", dir.display()))
 }
 
 fn ship_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
@@ -353,6 +436,7 @@ mod tests {
                 icon: None,
                 entitlements: None,
             }),
+            nsh: None,
             native: None,
         };
         let app = dir.path().join("demo.app");
@@ -390,6 +474,7 @@ mod tests {
                 icon: Some("AppIcon.icns".into()),
                 entitlements: None,
             }),
+            nsh: None,
             native: None,
         };
         let app = dir.path().join("demo.app");

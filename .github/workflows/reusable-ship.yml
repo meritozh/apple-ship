@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       kind:
-        description: App kind (gpui or native)
+        description: App kind (gpui, nsh, or native)
         required: true
         type: string
       channel:
@@ -43,15 +43,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - if: inputs.kind == 'gpui'
+      - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
         uses: dtolnay/rust-toolchain@stable
 
-      - if: inputs.kind == 'gpui'
+      - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
         uses: Swatinem/rust-cache@v2
 
       - name: Metal toolchain
         if: inputs.kind == 'gpui'
         run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install NSH CLI
+        if: inputs.kind == 'nsh'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - if: inputs.kind == 'native'
         uses: maxim-lobanov/setup-xcode@v1

@@ -33,6 +33,8 @@ impl std::fmt::Display for Channel {
 pub enum Kind {
     #[value(name = "gpui")]
     Gpui,
+    #[value(name = "nsh")]
+    Nsh,
     #[value(name = "native")]
     Native,
 }
@@ -41,6 +43,7 @@ impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Gpui => "gpui",
+            Self::Nsh => "nsh",
             Self::Native => "native",
         }
     }
