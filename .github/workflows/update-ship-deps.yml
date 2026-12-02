@@ -16,25 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check for GitHub Actions updates in src/workflow.rs
+      - name: Check for GitHub Actions updates in reusable-ship.yml
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 .github/scripts/update-ship-deps.py
-
-      - name: Setup Rust toolchain
-        if: steps.check.outputs.changed == 'true'
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        if: steps.check.outputs.changed == 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Verify tests and clippy
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          cargo test --locked
-          cargo clippy --all-targets -- -D warnings
 
       - name: Create Pull Request
         if: steps.check.outputs.changed == 'true'
@@ -42,9 +28,9 @@ jobs:
         with:
           branch: chore/update-ship-workflow-deps
           delete-branch: true
-          commit-message: "chore: update ship workflow dependencies"
-          title: "chore: update ship workflow dependencies"
+          commit-message: "chore: update reusable ship workflow dependencies"
+          title: "chore: update reusable ship workflow dependencies"
           body: |
-            Automated weekly update of GitHub Actions versions embedded in `src/workflow.rs`:
+            Automated weekly update of GitHub Actions versions in `.github/workflows/reusable-ship.yml`:
 
             ${{ steps.check.outputs.summary }}

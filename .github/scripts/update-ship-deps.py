@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check and upgrade GitHub Actions major versions embedded in src/workflow.rs."""
+"""Check and upgrade GitHub Actions major versions in .github/workflows/reusable-ship.yml."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-WORKFLOW_RS = Path("src/workflow.rs")
+TARGET_FILE = Path(".github/workflows/reusable-ship.yml")
 USES_RE = re.compile(r"uses:\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@v(\d+)\b")
 MAJOR_RE = re.compile(r"^v?(\d+)(?:\.\d+)*$")
 
@@ -73,12 +73,12 @@ def write_output(key: str, value: str) -> None:
 
 
 def main() -> int:
-    if not WORKFLOW_RS.is_file():
-        print(f"error: {WORKFLOW_RS} not found", file=sys.stderr)
+    if not TARGET_FILE.is_file():
+        print(f"error: {TARGET_FILE} not found", file=sys.stderr)
         return 1
 
     token = os.environ.get("GITHUB_TOKEN")
-    original = WORKFLOW_RS.read_text(encoding="utf-8")
+    original = TARGET_FILE.read_text(encoding="utf-8")
     updated = original
 
     found: dict[str, set[int]] = {}
@@ -104,7 +104,7 @@ def main() -> int:
 
     changed = updated != original
     if changed:
-        WORKFLOW_RS.write_text(updated, encoding="utf-8")
+        TARGET_FILE.write_text(updated, encoding="utf-8")
 
     summary = "\n".join(changes)
     write_output("changed", "true" if changed else "false")

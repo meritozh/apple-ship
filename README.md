@@ -35,9 +35,21 @@ prompted on a TTY (hidden). Non-TTY: `--password-stdin`.
 Kind is auto-detected from the repository. Pass `--kind gpui|native` to skip
 detection.
 
-`setup` writes `.github/workflows/macos-ship.yml` for this repo and stores the
+`setup` writes `.github/workflows/macos-ship.yml` (a thin caller referencing
+this repository's reusable workflow `reusable-ship.yml@main`) and stores the
 cert in the GitHub Environment `release`. Commit and push the workflow, then
 dispatch **macOS Ship** on GitHub (or push a `v*` tag for Developer ID).
+
+Because the build and release steps live in `reusable-ship.yml@main`, updates
+to GitHub Actions dependencies in `apple-ship` take effect automatically across
+all repositories without modifying their workflow files.
+
+To migrate an older repository's workflow to the reusable workflow without
+re-uploading certificates:
+
+```bash
+apple-ship refresh
+```
 
 `apple-ship ci` is the job body. It exits unless `GITHUB_ACTIONS=true`.
 

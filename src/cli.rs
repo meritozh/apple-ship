@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::commands::{ci, release, setup};
+use crate::commands::{ci, refresh, release, setup};
 use crate::policy::{Channel, Kind};
 
 pub fn run() -> Result<()> {
@@ -26,6 +26,7 @@ pub fn run() -> Result<()> {
             api_key,
             api_issuer,
         }),
+        Commands::Refresh { kind, channel } => refresh::run(kind, channel),
         Commands::Release { spec, kind } => release::run(&spec, kind),
         Commands::Ci { channel, kind } => ci::run(channel, kind),
     }
@@ -67,6 +68,15 @@ enum Commands {
         /// App Store Connect issuer UUID (with --api-key)
         #[arg(long)]
         api_issuer: Option<String>,
+    },
+    /// Regenerate .github/workflows/macos-ship.yml without re-uploading secrets
+    Refresh {
+        /// Skip auto-detect and configure workflow for this kind
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
+        /// Ensure this signing channel is included in the workflow
+        #[arg(long, value_enum)]
+        channel: Option<Channel>,
     },
     /// Bump version, commit, tag, and push to trigger CI
     Release {
