@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use base64::Engine;
 
 use crate::cert::{self, CertInfo};
-use crate::config::{self, CONFIG_FILE, WORKFLOW_FILE};
+use crate::config::{self, WORKFLOW_FILE};
 use crate::detect;
 use crate::github;
 use crate::macos;
@@ -42,6 +42,12 @@ pub fn run(opts: Options) -> Result<()> {
     let info = matching_cert(opts.channel, &infos)?;
     print_info(&cert_path, info);
 
+    let kind = match opts.kind {
+        Some(k) => k,
+        None => detect::detect_kind(&root)?,
+    };
+    let resolved = detect::resolve_config(&root, kind, &info.team_id)?;
+
     github::ensure_environment(&repo.name_with_owner)?;
     let (cert_secret, pass_secret) =
         policy::secrets_for_role(info.role).expect("release application certs have secret names");
@@ -65,12 +71,13 @@ pub fn run(opts: Options) -> Result<()> {
         opts.api_issuer,
     )?;
 
-    write_config(&root, opts.channel, info, opts.kind)?;
-    write_channel_entitlements(&root, opts.channel, &info.team_id)?;
-    write_workflow(&root)?;
+    if opts.channel == Channel::AppStore {
+        write_app_store_entitlements(&root, &info.team_id, &resolved.bundle_id)?;
+    }
+    write_workflow(&root, kind, opts.channel)?;
 
     println!(
-        "ok        {WORKFLOW_FILE} configured for {} ({})",
+        "ok        {WORKFLOW_FILE} configured for {} ({}, kind={kind})",
         opts.channel, repo.name_with_owner
     );
     println!("next      commit and push {WORKFLOW_FILE}, then dispatch the macOS Ship workflow on GitHub");
@@ -205,66 +212,39 @@ fn read_stdin_password() -> Result<String> {
     Ok(password)
 }
 
-fn write_config(root: &Path, channel: Channel, info: &CertInfo, kind: Option<Kind>) -> Result<()> {
-    let path = root.join(CONFIG_FILE);
-    let had_file = path.exists();
-    let existing = if had_file {
-        Some(config::load(root)?.config)
-    } else {
-        None
-    };
-    let cfg = detect::prepare_for_setup(root, existing, kind, channel, &info.team_id)?;
-    config::save(root, &cfg)?;
+fn write_app_store_entitlements(root: &Path, team_id: &str, bundle_id: &str) -> Result<()> {
+    let dir = root.join("packaging");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("app-store.entitlements");
+    if !path.exists() {
+        fs::write(
+            &path,
+            macos::app_store_entitlements_template(team_id, bundle_id),
+        )?;
+        println!("wrote     {}", path.display());
+    }
+    Ok(())
+}
+
+fn write_workflow(root: &Path, kind: Kind, channel: Channel) -> Result<()> {
+    let path = root.join(WORKFLOW_FILE);
+    let mut channels = workflow::read_channels(&path);
+    if !channels.contains(&channel) {
+        channels.push(channel);
+        channels.sort_by_key(|c| match c {
+            Channel::DeveloperId => 0,
+            Channel::AppStore => 1,
+        });
+    }
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, workflow::render(kind, &channels))?;
     println!(
-        "config    {} {CONFIG_FILE}  kind={}  channels={}",
-        if had_file { "updated" } else { "wrote" },
-        cfg.kind,
-        cfg.channels
+        "workflow  wrote {WORKFLOW_FILE}  channels={}",
+        channels
             .iter()
             .map(|c| c.as_str())
             .collect::<Vec<_>>()
             .join(",")
     );
-    Ok(())
-}
-
-fn write_channel_entitlements(root: &Path, channel: Channel, team_id: &str) -> Result<()> {
-    let dir = root.join("packaging");
-    fs::create_dir_all(&dir)?;
-    match channel {
-        Channel::DeveloperId => {
-            let path = dir.join("developer-id.entitlements");
-            if !path.exists() {
-                fs::write(&path, macos::default_entitlements())?;
-                println!("wrote     {}", path.display());
-            }
-        }
-        Channel::AppStore => {
-            let bundle_id = config::load(root)?.config.bundle_id;
-            let path = dir.join("app-store.entitlements");
-            if !path.exists() {
-                fs::write(
-                    &path,
-                    macos::app_store_entitlements_template(team_id, &bundle_id),
-                )?;
-                println!("wrote     {}", path.display());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_workflow(root: &Path) -> Result<()> {
-    let located = config::load(root)?;
-    if located.config.channels.is_empty() {
-        bail!("{CONFIG_FILE} has no channels; setup did not record the channel");
-    }
-    let path = root.join(WORKFLOW_FILE);
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(
-        &path,
-        workflow::render(located.config.kind, &located.config.channels),
-    )?;
-    println!("workflow  wrote {WORKFLOW_FILE}");
     Ok(())
 }

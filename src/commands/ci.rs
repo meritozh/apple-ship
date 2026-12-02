@@ -4,24 +4,27 @@ use anyhow::{bail, Result};
 
 use crate::bundle;
 use crate::config;
+use crate::detect;
 use crate::macos;
-use crate::policy::{self, Channel};
+use crate::policy::{self, Channel, Kind};
 
-pub fn run(channel: Channel) -> Result<()> {
+pub fn run(channel: Channel, kind: Option<Kind>) -> Result<()> {
     macos::require_github_actions()?;
-    let cwd = env::current_dir()?;
-    let located = config::load(&cwd)?;
-    if !located.config.channels.contains(&channel) {
-        anyhow::bail!(
-            "{channel} is not configured in apple-ship.toml. Run `apple-ship setup --channel {channel} --cert <p12>` in this repo."
-        );
-    }
     if !policy::ci_supports(channel) {
         bail!(
             "this apple-ship build ships {channel} artifacts in a later phase. Developer ID is implemented; App Store pkg export is not."
         );
     }
-    let config = located.config;
+
+    let cwd = env::current_dir()?;
+    let root = config::find_root(&cwd)?;
+    let team_id = macos::env_nonempty("APPLE_TEAM_ID")
+        .ok_or_else(|| anyhow::anyhow!("APPLE_TEAM_ID is missing or empty"))?;
+    let kind = match kind {
+        Some(k) => k,
+        None => detect::detect_kind(&root)?,
+    };
+    let config = detect::resolve_config(&root, kind, &team_id)?;
 
     let role = policy::application_role(channel);
     let (cert_var, pass_var) = policy::secrets_for_role(role)
@@ -33,10 +36,10 @@ pub fn run(channel: Channel) -> Result<()> {
     macos::import_certificate_p12(&p12, &password)?;
 
     println!(
-        "shipping  {} ({})  channel={channel}  team={}",
-        config.product_name, config.kind, config.team_id
+        "shipping  {} v{} ({})  channel={channel}  team={}",
+        config.product_name, config.version, config.kind, config.team_id
     );
-    let artifact = bundle::ship_developer_id(&located.root, &config)?;
+    let artifact = bundle::ship_developer_id(&root, &config)?;
     macos::write_github_output("artifact", &artifact.to_string_lossy())?;
     macos::write_github_output("channel", channel.as_str())?;
     println!("artifact  {}", artifact.display());

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::commands::{ci, release, setup};
+use crate::commands::{ci, refresh, release, setup};
 use crate::policy::{Channel, Kind};
 
 pub fn run() -> Result<()> {
@@ -26,8 +26,9 @@ pub fn run() -> Result<()> {
             api_key,
             api_issuer,
         }),
-        Commands::Release { spec } => release::run(&spec),
-        Commands::Ci { channel } => ci::run(channel),
+        Commands::Refresh { kind, channel } => refresh::run(kind, channel),
+        Commands::Release { spec, kind } => release::run(&spec, kind),
+        Commands::Ci { channel, kind } => ci::run(channel, kind),
     }
 }
 
@@ -52,7 +53,7 @@ enum Commands {
         /// PKCS#12 file, or a folder of .cer/.p12 files (channel selects the matching cert)
         #[arg(long)]
         cert: PathBuf,
-        /// Skip auto-detect and generate apple-ship.toml for this kind
+        /// Skip auto-detect and configure workflow for this kind
         #[arg(long, value_enum)]
         kind: Option<Kind>,
         /// Read the PKCS#12 password from stdin instead of prompting
@@ -68,14 +69,29 @@ enum Commands {
         #[arg(long)]
         api_issuer: Option<String>,
     },
+    /// Regenerate .github/workflows/macos-ship.yml without re-uploading secrets
+    Refresh {
+        /// Skip auto-detect and configure workflow for this kind
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
+        /// Ensure this signing channel is included in the workflow
+        #[arg(long, value_enum)]
+        channel: Option<Channel>,
+    },
     /// Bump version, commit, tag, and push to trigger CI
     Release {
         /// vX.Y.Z, or major / minor / patch
         spec: String,
+        /// Skip auto-detect and release for this kind
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
     },
     /// Build, sign, and notarize. Only runs on GitHub Actions.
     Ci {
         #[arg(long, value_enum)]
         channel: Channel,
+        /// Skip auto-detect and build for this kind
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
     },
 }

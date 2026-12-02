@@ -1,0 +1,87 @@
+name: Reusable macOS Ship
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: App kind (gpui, nsh, or native)
+        required: true
+        type: string
+      channel:
+        description: Signing channel (developer-id or app-store)
+        required: false
+        type: string
+        default: developer-id
+      environment:
+        description: GitHub Environment holding signing secrets
+        required: false
+        type: string
+        default: release
+
+permissions:
+  contents: write
+
+jobs:
+  ship:
+    name: Ship macOS
+    environment: ${{ inputs.environment }}
+    runs-on: macos-latest
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_CERTIFICATE_APP_STORE: ${{ secrets.APPLE_CERTIFICATE_APP_STORE }}
+      APPLE_CERTIFICATE_APP_STORE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_APP_STORE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
+        uses: dtolnay/rust-toolchain@stable
+
+      - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Metal toolchain
+        if: inputs.kind == 'gpui'
+        run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install NSH CLI
+        if: inputs.kind == 'nsh'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - if: inputs.kind == 'native'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "latest-stable"
+
+      - name: Install apple-ship
+        run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
+
+      - name: Ship
+        id: ship
+        run: apple-ship ci --channel "$CHANNEL" --kind "${{ inputs.kind }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ env.CHANNEL }}
+          path: ${{ steps.ship.outputs.artifact }}
+          if-no-files-found: error
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') && env.CHANNEL == 'developer-id'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ${{ steps.ship.outputs.artifact }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true

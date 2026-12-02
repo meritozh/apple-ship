@@ -1,0 +1,36 @@
+name: Update Ship Workflow Dependencies
+
+on:
+  schedule:
+    # Run every 7 days (Mondays at 00:00 UTC)
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for GitHub Actions updates in reusable-ship.yml
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/update-ship-deps.py
+
+      - name: Create Pull Request
+        if: steps.check.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: chore/update-ship-workflow-deps
+          delete-branch: true
+          commit-message: "chore: update reusable ship workflow dependencies"
+          title: "chore: update reusable ship workflow dependencies"
+          body: |
+            Automated weekly update of GitHub Actions versions in `.github/workflows/reusable-ship.yml`:
+
+            ${{ steps.check.outputs.summary }}
