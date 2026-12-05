@@ -27,8 +27,63 @@ permissions:
   contents: write
 
 jobs:
+  warm-cache:
+    name: Warm Rust Cache
+    if: >-
+      github.event_name == 'push' &&
+      !startsWith(github.ref, 'refs/tags/') &&
+      !startsWith(github.event.head_commit.message, 'Release v') &&
+      (inputs.kind == 'gpui' || inputs.kind == 'nsh')
+    runs-on: macos-latest
+    concurrency:
+      group: apple-ship-cache-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-ship-${{ inputs.kind }}"
+
+      - name: Metal toolchain
+        if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'gpui'
+        run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install apple-ship
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
+
+      - name: Install NSH CLI
+        if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'nsh'
+        env:
+          INPUT_NSH_VERSION: ${{ inputs.nsh-version }}
+        run: |
+          NSH_VER="$INPUT_NSH_VERSION"
+          if [ -z "$NSH_VER" ]; then
+            NSH_VER="$(apple-ship nsh-version)"
+          fi
+          if [ -n "$NSH_VER" ] && [ "$NSH_VER" != "latest" ]; then
+            case "$NSH_VER" in
+              v*|nightly) ;;
+              *) NSH_VER="v$NSH_VER" ;;
+            esac
+            echo "Installing NSH CLI $NSH_VER"
+            curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VER" sh
+          else
+            curl -fsSL https://nsh.dev/install.sh | sh
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Warm Rust build cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: apple-ship warm-cache --kind "${{ inputs.kind }}"
+
   ship:
     name: Ship macOS
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     environment: ${{ inputs.environment }}
     runs-on: macos-latest
     env:
@@ -53,6 +108,9 @@ jobs:
 
       - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-ship-${{ inputs.kind }}"
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Metal toolchain
         if: inputs.kind == 'gpui'

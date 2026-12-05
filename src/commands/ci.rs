@@ -45,3 +45,18 @@ pub fn run(channel: Channel, kind: Option<Kind>) -> Result<()> {
     println!("artifact  {}", artifact.display());
     Ok(())
 }
+
+pub fn warm_cache(kind: Option<Kind>) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let root = config::find_root(&cwd)?;
+    let kind = match kind {
+        Some(k) => k,
+        None => detect::detect_kind(&root)?,
+    };
+    let config = detect::resolve_config(&root, kind, "")?;
+    println!(
+        "warming   {} v{} ({})",
+        config.product_name, config.version, config.kind
+    );
+    bundle::warm_cache(&root, &config)
+}

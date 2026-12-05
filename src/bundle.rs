@@ -18,24 +18,48 @@ pub fn ship_developer_id(root: &Path, config: &Config) -> Result<PathBuf> {
     }
 }
 
-fn ship_nsh(root: &Path, config: &Config) -> Result<PathBuf> {
-    let nsh = config.nsh()?;
-    let out_dir = root.join("target/apple-ship");
-    let nsh_out = out_dir.join("nsh-out");
-    if nsh_out.exists() {
-        fs::remove_dir_all(&nsh_out)?;
+pub fn warm_cache(root: &Path, config: &Config) -> Result<()> {
+    match config.kind {
+        Kind::Gpui => {
+            build_gpui(root, config)?;
+            Ok(())
+        }
+        Kind::Nsh => {
+            let out_dir = root.join("target/apple-ship");
+            let nsh_out = out_dir.join("nsh-out");
+            build_nsh(root, &nsh_out)?;
+            if out_dir.exists() {
+                let _ = fs::remove_dir_all(&out_dir);
+            }
+            Ok(())
+        }
+        Kind::Native => Ok(()),
     }
-    fs::create_dir_all(&nsh_out)?;
+}
+
+fn build_nsh(root: &Path, nsh_out: &Path) -> Result<()> {
+    if nsh_out.exists() {
+        fs::remove_dir_all(nsh_out)?;
+    }
+    fs::create_dir_all(nsh_out)?;
 
     let status = Command::new("nsh")
         .args(["package", "--target", "macos", "--out"])
-        .arg(&nsh_out)
+        .arg(nsh_out)
         .current_dir(root)
         .status()
         .context("nsh package --target macos")?;
     if !status.success() {
         bail!("nsh package --target macos failed");
     }
+    Ok(())
+}
+
+fn ship_nsh(root: &Path, config: &Config) -> Result<PathBuf> {
+    let nsh = config.nsh()?;
+    let out_dir = root.join("target/apple-ship");
+    let nsh_out = out_dir.join("nsh-out");
+    build_nsh(root, &nsh_out)?;
 
     let app = find_app_recursive(&nsh_out)
         .or_else(|_| find_app_recursive(&root.join(".nsh/out")))
@@ -100,7 +124,7 @@ fn find_app_recursive(dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("nsh package produced no .app under {}", dir.display()))
 }
 
-fn ship_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
+fn build_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
     let gpui = config.gpui()?;
     let mut build = Command::new("cargo");
     build.arg("build").arg("--release").current_dir(root);
@@ -116,6 +140,12 @@ fn ship_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
     if !bin_path.is_file() {
         bail!("release binary not found at {}", bin_path.display());
     }
+    Ok(bin_path)
+}
+
+fn ship_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
+    let gpui = config.gpui()?;
+    let bin_path = build_gpui(root, config)?;
 
     let out_dir = root.join("target/apple-ship");
     fs::create_dir_all(&out_dir)?;

@@ -32,6 +32,7 @@ pub fn run() -> Result<()> {
         Commands::Refresh { kind, channel } => refresh::run(kind, channel),
         Commands::Release { spec, kind } => release::run(&spec, kind),
         Commands::Ci { channel, kind } => ci::run(channel, kind),
+        Commands::WarmCache { kind } => ci::warm_cache(kind),
         Commands::NshVersion => {
             let cwd = env::current_dir()?;
             let root = config::find_root(&cwd).unwrap_or(cwd);
@@ -101,6 +102,12 @@ enum Commands {
     Ci {
         #[arg(long, value_enum)]
         channel: Channel,
+        /// Skip auto-detect and build for this kind
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
+    },
+    /// Build without signing to warm the default-branch Rust CI cache
+    WarmCache {
         /// Skip auto-detect and build for this kind
         #[arg(long, value_enum)]
         kind: Option<Kind>,
