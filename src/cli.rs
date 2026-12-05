@@ -1,9 +1,12 @@
+use std::env;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::commands::{ci, refresh, release, setup};
+use crate::config;
+use crate::detect;
 use crate::policy::{Channel, Kind};
 
 pub fn run() -> Result<()> {
@@ -29,6 +32,14 @@ pub fn run() -> Result<()> {
         Commands::Refresh { kind, channel } => refresh::run(kind, channel),
         Commands::Release { spec, kind } => release::run(&spec, kind),
         Commands::Ci { channel, kind } => ci::run(channel, kind),
+        Commands::NshVersion => {
+            let cwd = env::current_dir()?;
+            let root = config::find_root(&cwd).unwrap_or(cwd);
+            if let Some(tag) = detect::detect_nsh_version(&root) {
+                println!("{tag}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -94,4 +105,6 @@ enum Commands {
         #[arg(long, value_enum)]
         kind: Option<Kind>,
     },
+    /// Print the NSH CLI release tag (e.g. v0.8.0) matching this repo, if detected
+    NshVersion,
 }

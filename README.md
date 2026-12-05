@@ -62,6 +62,14 @@ the `Cargo.toml` version; otherwise a standard `Info.plist` is generated
 automatically during CI bundling. Optional overrides can be placed in
 `[package.metadata.apple-ship]` (`bundle_id`, `product_name`).
 
+## NSH projects
+
+For NSH projects, `reusable-ship.yml` automatically pins the NSH CLI version to
+match the `nsh-core` (or `nsh-base`) version locked in `Cargo.lock` (falling
+back to `Cargo.toml`, or `latest` for pure TSX apps). Future upstream NSH
+releases therefore will not break packaging. Pass `nsh-version` to the reusable
+workflow to override.
+
 ## Release
 
 After setup, bump the version in `Cargo.toml` (or `project.yml` for native),
