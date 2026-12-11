@@ -116,6 +116,7 @@ pub fn run() -> Result<()> {
             cert,
             vault_key,
             create_cert,
+            clean,
             kind,
             password_stdin,
             apple_id,
@@ -128,6 +129,7 @@ pub fn run() -> Result<()> {
             cert,
             vault_key,
             create_cert,
+            clean,
             kind,
             password_stdin,
             apple_id,
@@ -247,6 +249,9 @@ enum Commands {
         /// Explicitly allow creating a new Developer ID certificate if missing from the vault
         #[arg(long)]
         create_cert: bool,
+        /// Clean up legacy repo-level APPLE_* secrets, stale workflow files, and reset workflow channels
+        #[arg(long)]
+        clean: bool,
         /// Skip auto-detect and configure workflow for this kind
         #[arg(long, value_enum)]
         kind: Option<Kind>,
