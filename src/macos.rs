@@ -371,20 +371,23 @@ pub fn app_store_entitlements_template(team_id: &str, bundle_id: &str) -> String
 }
 
 /// Disposable temporary keychain that never modifies `login.keychain-db`.
-/// Prepends itself to the user's keychain search list while alive, and on Drop
-/// restores the previous search list and deletes the temporary keychain file.
+/// Prepends itself to the user's keychain search list while alive, sweeps any
+/// orphaned temp keychains left behind by crashed/killed prior runs, and on Drop
+/// removes only itself from the live search list and deletes its keychain file.
 pub struct TempKeychain {
     path: PathBuf,
     password: String,
-    previous_search_list: Vec<String>,
+    fallback_search_list: Vec<String>,
 }
 
 impl TempKeychain {
     pub fn create() -> Result<Self> {
-        let tmp = std::env::var("RUNNER_TEMP")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
+        let tmp = temp_keychain_dir();
         fs::create_dir_all(&tmp)?;
+
+        // Sweep orphaned temp keychains whose owning PID is no longer alive.
+        cleanup_stale_temp_keychains(&tmp);
+
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -425,16 +428,12 @@ impl TempKeychain {
                 new_list.push(existing.clone());
             }
         }
-        let mut list_args: Vec<&str> = vec!["list-keychains", "-d", "user", "-s"];
-        for item in &new_list {
-            list_args.push(item.as_str());
-        }
-        run("security", &list_args)?;
+        set_user_keychains(&new_list)?;
 
         Ok(Self {
             path,
             password,
-            previous_search_list,
+            fallback_search_list: previous_search_list,
         })
     }
 
@@ -528,12 +527,22 @@ impl TempKeychain {
 
 impl Drop for TempKeychain {
     fn drop(&mut self) {
-        if !self.previous_search_list.is_empty() {
-            let mut args: Vec<&str> = vec!["list-keychains", "-d", "user", "-s"];
-            for item in &self.previous_search_list {
-                args.push(item.as_str());
-            }
-            let _ = run_allow_fail("security", &args);
+        let self_str = self.path.to_string_lossy().into_owned();
+        let current = current_user_keychains();
+        let mut remaining: Vec<String> = current
+            .into_iter()
+            .filter(|entry| entry != &self_str && !is_dead_temp_keychain(Path::new(entry)))
+            .collect();
+        if remaining.is_empty() {
+            remaining = self
+                .fallback_search_list
+                .iter()
+                .filter(|entry| *entry != &self_str && !is_dead_temp_keychain(Path::new(entry)))
+                .cloned()
+                .collect();
+        }
+        if !remaining.is_empty() {
+            let _ = set_user_keychains(&remaining);
         }
         let _ = run_allow_fail(
             "security",
@@ -541,6 +550,96 @@ impl Drop for TempKeychain {
         );
         let _ = fs::remove_file(&self.path);
     }
+}
+
+fn temp_keychain_dir() -> PathBuf {
+    std::env::var("RUNNER_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+fn set_user_keychains(list: &[String]) -> Result<()> {
+    let mut args: Vec<&str> = vec!["list-keychains", "-d", "user", "-s"];
+    for item in list {
+        args.push(item.as_str());
+    }
+    run("security", &args).map(|_| ())
+}
+
+/// Remove any orphaned `apple-ship-<PID>-*.keychain-db` files and search-list entries
+/// left behind by processes that crashed or were killed with SIGKILL.
+/// Live concurrent `apple-ship` processes are never touched.
+pub fn cleanup_stale_temp_keychains(tmp_dir: &Path) {
+    let current = current_user_keychains();
+    let mut stale_paths: Vec<PathBuf> = Vec::new();
+    let mut kept_list: Vec<String> = Vec::with_capacity(current.len());
+
+    for entry in &current {
+        let p = Path::new(entry);
+        if is_dead_temp_keychain(p) {
+            stale_paths.push(p.to_path_buf());
+        } else {
+            kept_list.push(entry.clone());
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(tmp_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if is_dead_temp_keychain(&p) && !stale_paths.contains(&p) {
+                stale_paths.push(p);
+            }
+        }
+    }
+
+    if !stale_paths.is_empty() && kept_list.len() < current.len() && !kept_list.is_empty() {
+        let _ = set_user_keychains(&kept_list);
+    }
+    for stale in stale_paths {
+        let _ = run_allow_fail("security", &["delete-keychain", &stale.to_string_lossy()]);
+        let _ = fs::remove_file(&stale);
+    }
+}
+
+fn is_dead_temp_keychain(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(pid) = parse_temp_keychain_pid(name) else {
+        return false;
+    };
+    !is_pid_alive(pid)
+}
+
+fn parse_temp_keychain_pid(filename: &str) -> Option<u32> {
+    let rest = filename.strip_prefix("apple-ship-")?;
+    let stem = rest.strip_suffix(".keychain-db")?;
+    let (pid_str, nonce) = stem.split_once('-')?;
+    if nonce.is_empty() {
+        return None;
+    }
+    pid_str.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // ESRCH (3 on macOS/Linux) means no such process; EPERM means process exists.
+    std::io::Error::last_os_error().raw_os_error() != Some(3)
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(_pid: u32) -> bool {
+    true
 }
 
 fn current_user_keychains() -> Vec<String> {
@@ -721,5 +820,18 @@ mod tests {
                 "***"
             ]
         );
+    }
+
+    #[test]
+    fn parses_temp_keychain_pid_and_checks_liveness() {
+        assert_eq!(
+            parse_temp_keychain_pid("apple-ship-12345-9999999.keychain-db"),
+            Some(12345)
+        );
+        assert_eq!(parse_temp_keychain_pid("login.keychain-db"), None);
+        assert_eq!(parse_temp_keychain_pid("apple-ship.keychain-db"), None);
+        assert!(is_pid_alive(std::process::id()));
+        // PID 99_999_999 cannot exist on macOS (PID_MAX is 99999).
+        assert!(!is_pid_alive(99_999_999));
     }
 }

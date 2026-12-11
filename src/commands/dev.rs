@@ -100,10 +100,15 @@ fn install_sigint_catcher() {
     extern "C" {
         fn signal(sig: i32, handler: usize) -> usize;
     }
-    extern "C" fn handle_sigint(_sig: i32) {}
+    extern "C" fn handle_signal(_sig: i32) {}
+    const SIGHUP: i32 = 1;
     const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
     unsafe {
-        signal(SIGINT, handle_sigint as *const () as usize);
+        let handler = handle_signal as *const () as usize;
+        signal(SIGHUP, handler);
+        signal(SIGINT, handler);
+        signal(SIGTERM, handler);
     }
 }
 
@@ -113,7 +118,7 @@ fn install_sigint_catcher() {}
 #[cfg(unix)]
 fn was_interrupted(status: &std::process::ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt;
-    status.signal() == Some(2) || status.code() == Some(130)
+    matches!(status.signal(), Some(1 | 2 | 15)) || matches!(status.code(), Some(129 | 130 | 143))
 }
 
 #[cfg(not(unix))]
