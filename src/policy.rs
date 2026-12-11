@@ -28,10 +28,8 @@ impl Platform {
     }
 
     pub fn bundle_id_platform(self) -> AscBundleIdPlatform {
-        match self {
-            Self::MacOs => AscBundleIdPlatform::MacOs,
-            Self::Ios => AscBundleIdPlatform::Ios,
-        }
+        let _ = self;
+        AscBundleIdPlatform::Universal
     }
 }
 
