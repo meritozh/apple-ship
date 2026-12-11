@@ -39,6 +39,7 @@ const LEGACY_APPLE_SECRETS: &[&str] = &[
 
 pub struct Options {
     pub account: Option<String>,
+    pub dir: Option<PathBuf>,
     pub platform: Platform,
     pub channel: Channel,
     pub cert: Option<PathBuf>,
@@ -56,15 +57,18 @@ pub fn run(opts: Options) -> Result<()> {
     github::require_auth()?;
     let repo = github::current_repo()?;
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd)?;
+    let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
     let kind = match opts.kind {
         Some(k) => k,
-        None => detect::detect_kind(&root)?,
+        None => detect::detect_kind(&layout.app_dir)?,
     };
+    if let Some(rel) = &layout.app_rel {
+        println!("app       {rel} (kind={kind})");
+    }
 
     if let Some(cert_arg) = opts.cert {
         return run_legacy_cert_setup(
-            &root,
+            &layout,
             &repo.name_with_owner,
             kind,
             opts.platform,
@@ -77,14 +81,19 @@ pub fn run(opts: Options) -> Result<()> {
         );
     }
 
-    run_vault_setup(&root, &repo.name_with_owner, kind, &opts)
+    run_vault_setup(&layout, &repo.name_with_owner, kind, &opts)
 }
 
-fn run_vault_setup(root: &Path, repo: &str, kind: Kind, opts: &Options) -> Result<()> {
+fn run_vault_setup(
+    layout: &config::RepoLayout,
+    repo: &str,
+    kind: Kind,
+    opts: &Options,
+) -> Result<()> {
     let (acc_name, vault) = account::open_vault(opts.account.as_deref())?;
     let manifest = vault.read_manifest()?;
     let asc_client = vault.asc_client()?;
-    let resolved = detect::resolve_config(root, kind, &manifest.team_id)?;
+    let resolved = detect::resolve_config(&layout.app_dir, kind, &manifest.team_id)?;
 
     // 1. Sync required certificates into Vault.
     for role in policy::required_cert_roles(opts.platform, opts.channel) {
@@ -138,13 +147,20 @@ fn run_vault_setup(root: &Path, repo: &str, kind: Kind, opts: &Options) -> Resul
 
     if opts.platform == Platform::MacOs && opts.channel == Channel::AppStore && kind != Kind::Native
     {
-        write_app_store_entitlements(root, &manifest.team_id, &resolved.bundle_id)?;
+        write_app_store_entitlements(&layout.app_dir, &manifest.team_id, &resolved.bundle_id)?;
     }
 
-    let wf_file = write_workflow(root, opts.platform, kind, opts.channel, opts.clean)?;
+    let wf_file = write_workflow(
+        &layout.repo_root,
+        opts.platform,
+        kind,
+        opts.channel,
+        layout.app_rel.as_deref(),
+        opts.clean,
+    )?;
 
     // 6. Detect (and with --clean, remove) stale legacy Apple shipping workflows.
-    cleanup_stale_workflows(root, opts.clean)?;
+    cleanup_stale_workflows(&layout.repo_root, opts.clean)?;
 
     println!(
         "ok        {wf_file} configured for {} {} ({repo}, kind={kind}, account={acc_name})",
@@ -232,7 +248,7 @@ fn to_ssh_vault_url(url: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn run_legacy_cert_setup(
-    root: &Path,
+    layout: &config::RepoLayout,
     repo: &str,
     kind: Kind,
     platform: Platform,
@@ -255,7 +271,7 @@ fn run_legacy_cert_setup(
     let info = matching_cert(channel, &infos)?;
     print_info(&cert_path, info);
 
-    let resolved = detect::resolve_config(root, kind, &info.team_id)?;
+    let resolved = detect::resolve_config(&layout.app_dir, kind, &info.team_id)?;
 
     github::ensure_environment(repo)?;
     let (cert_secret, pass_secret) =
@@ -271,9 +287,16 @@ fn run_legacy_cert_setup(
     configure_notary(repo, channel, apple_id, api_key, api_issuer)?;
 
     if platform == Platform::MacOs && channel == Channel::AppStore {
-        write_app_store_entitlements(root, &info.team_id, &resolved.bundle_id)?;
+        write_app_store_entitlements(&layout.app_dir, &info.team_id, &resolved.bundle_id)?;
     }
-    let wf_file = write_workflow(root, platform, kind, channel, false)?;
+    let wf_file = write_workflow(
+        &layout.repo_root,
+        platform,
+        kind,
+        channel,
+        layout.app_rel.as_deref(),
+        false,
+    )?;
 
     println!("ok        {wf_file} configured for {platform} {channel} ({repo}, kind={kind})");
     println!("next      commit and push {wf_file}, then dispatch the workflow on GitHub");
@@ -488,6 +511,7 @@ fn write_workflow(
     platform: Platform,
     kind: Kind,
     channel: Channel,
+    dir: Option<&str>,
     reset_channels: bool,
 ) -> Result<&'static str> {
     let rel = config::workflow_file(platform);
@@ -509,7 +533,7 @@ fn write_workflow(
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(
         &path,
-        workflow::render_for_platform(platform, kind, &channels),
+        workflow::render_for_platform(platform, kind, &channels, dir),
     )?;
     println!(
         "workflow  wrote {rel}  platform={platform}  channels={}",

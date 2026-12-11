@@ -9,35 +9,38 @@ use crate::policy::Kind;
 use crate::stamp;
 use crate::version::{self, SemVer};
 
-pub fn run(spec: &str, kind: Option<Kind>) -> Result<()> {
+pub fn run(spec: &str, kind: Option<Kind>, explicit_dir: Option<&std::path::Path>) -> Result<()> {
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd)?;
-    require_clean(&root)?;
+    let layout = config::resolve_layout(&cwd, explicit_dir)?;
+    require_clean(&layout.repo_root)?;
 
     let kind = match kind {
         Some(k) => k,
-        None => detect::detect_kind(&root)?,
+        None => detect::detect_kind(&layout.app_dir)?,
     };
-    let mut cfg = detect::resolve_config(&root, kind, "")?;
+    let mut cfg = detect::resolve_config(&layout.app_dir, kind, "")?;
     let current = SemVer::parse(&cfg.version)?;
     let next = current.bump(version::parse_spec(spec)?)?;
     cfg.version = next.to_string();
     cfg.build += 1;
 
-    let changed = stamp::stamp(&root, &cfg)?;
+    let changed = stamp::stamp(&layout.app_dir, &cfg)?;
     if changed.is_empty() {
         bail!("no version files were updated");
     }
 
     let tag = format!("v{next}");
     for path in &changed {
-        let rel = path.strip_prefix(&root).unwrap_or(path);
-        git(&root, &["add", "--", &rel.to_string_lossy()])?;
+        let rel = path.strip_prefix(&layout.repo_root).unwrap_or(path);
+        git(&layout.repo_root, &["add", "--", &rel.to_string_lossy()])?;
     }
-    git(&root, &["commit", "-m", &format!("Release {tag}")])?;
-    git(&root, &["tag", &tag])?;
-    git(&root, &["push", "origin", "HEAD"])?;
-    git(&root, &["push", "origin", &tag])?;
+    git(
+        &layout.repo_root,
+        &["commit", "-m", &format!("Release {tag}")],
+    )?;
+    git(&layout.repo_root, &["tag", &tag])?;
+    git(&layout.repo_root, &["push", "origin", "HEAD"])?;
+    git(&layout.repo_root, &["push", "origin", &tag])?;
     println!("released  {tag}  (build {})", cfg.build);
     println!("next      GitHub Actions macOS Ship should start on tag {tag}");
     Ok(())

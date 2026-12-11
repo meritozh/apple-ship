@@ -15,6 +15,7 @@ use crate::vault::{self, Vault};
 
 pub struct ShipOptions {
     pub account: Option<String>,
+    pub dir: Option<PathBuf>,
     pub platform: Platform,
     pub channel: Channel,
     pub kind: Option<Kind>,
@@ -25,7 +26,8 @@ pub struct ShipOptions {
 
 pub fn run(opts: ShipOptions) -> Result<()> {
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd)?;
+    let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
+    let root = layout.app_dir;
     let kind = match opts.kind {
         Some(k) => k,
         None => detect::detect_kind(&root)?,

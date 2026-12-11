@@ -12,14 +12,21 @@ use crate::macos;
 use crate::policy::{self, Channel, Kind, Platform};
 use crate::vault::Vault;
 
-pub fn run(platform: Platform, channel: Channel, kind: Option<Kind>, upload: bool) -> Result<()> {
+pub fn run(
+    platform: Platform,
+    channel: Channel,
+    kind: Option<Kind>,
+    upload: bool,
+    explicit_dir: Option<&std::path::Path>,
+) -> Result<()> {
     macos::require_github_actions()?;
     if !policy::ci_supports(platform, channel) {
         bail!("apple-ship ci does not support platform={platform} channel={channel}");
     }
 
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd)?;
+    let layout = config::resolve_layout(&cwd, explicit_dir)?;
+    let root = layout.app_dir;
     let kind = match kind {
         Some(k) => k,
         None => detect::detect_kind(&root)?,
@@ -89,9 +96,10 @@ pub fn run(platform: Platform, channel: Channel, kind: Option<Kind>, upload: boo
     Ok(())
 }
 
-pub fn warm_cache(kind: Option<Kind>) -> Result<()> {
+pub fn warm_cache(kind: Option<Kind>, explicit_dir: Option<&std::path::Path>) -> Result<()> {
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd)?;
+    let layout = config::resolve_layout(&cwd, explicit_dir)?;
+    let root = layout.app_dir;
     let kind = match kind {
         Some(k) => k,
         None => detect::detect_kind(&root)?,

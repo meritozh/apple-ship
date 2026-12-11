@@ -16,6 +16,7 @@ use crate::vault::{Vault, VaultProfile, VaultProfileMeta};
 
 pub struct SyncOptions {
     pub account: Option<String>,
+    pub dir: Option<std::path::PathBuf>,
     pub platform: Platform,
     pub channel: Channel,
     pub bundle_id: Option<String>,
@@ -101,12 +102,12 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
         }
         None => {
             let cwd = env::current_dir()?;
-            let root = config::find_root(&cwd)?;
+            let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
             let kind = match opts.kind {
                 Some(k) => k,
-                None => detect::detect_kind(&root)?,
+                None => detect::detect_kind(&layout.app_dir)?,
             };
-            let cfg = detect::resolve_config(&root, kind, &manifest.team_id)?;
+            let cfg = detect::resolve_config(&layout.app_dir, kind, &manifest.team_id)?;
             (cfg.bundle_id, opts.app_name.unwrap_or(cfg.product_name))
         }
     };

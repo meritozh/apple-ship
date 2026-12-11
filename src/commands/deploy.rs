@@ -15,6 +15,7 @@ use crate::policy::{Channel, Kind, Platform};
 
 pub struct DeployOptions {
     pub account: Option<String>,
+    pub dir: Option<std::path::PathBuf>,
     pub platform: Platform,
     pub device_query: Option<String>,
     pub kind: Option<Kind>,
@@ -23,7 +24,8 @@ pub struct DeployOptions {
 
 pub fn run(opts: DeployOptions) -> Result<()> {
     let cwd = env::current_dir()?;
-    let root = config::find_root(&cwd)?;
+    let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
+    let root = layout.app_dir;
     let kind = match opts.kind {
         Some(k) => k,
         None => detect::detect_kind(&root)?,

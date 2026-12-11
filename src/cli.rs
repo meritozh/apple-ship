@@ -13,6 +13,7 @@ use crate::policy::{Channel, Kind, Platform};
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let global_account = cli.account;
+    let global_dir = cli.dir;
     match cli.command {
         Commands::Account { command } => match command {
             AccountCommands::Add {
@@ -74,6 +75,7 @@ pub fn run() -> Result<()> {
                 create_cert,
             } => profile::sync(profile::SyncOptions {
                 account: global_account,
+                dir: global_dir,
                 platform,
                 channel,
                 bundle_id,
@@ -90,6 +92,7 @@ pub fn run() -> Result<()> {
             no_launch,
         } => deploy::run(deploy::DeployOptions {
             account: global_account,
+            dir: global_dir,
             platform,
             device_query: device,
             kind,
@@ -104,6 +107,7 @@ pub fn run() -> Result<()> {
             create_cert,
         } => ship::run(ship::ShipOptions {
             account: global_account,
+            dir: global_dir,
             platform,
             channel,
             kind,
@@ -125,6 +129,7 @@ pub fn run() -> Result<()> {
             api_issuer,
         } => setup::run(setup::Options {
             account: global_account,
+            dir: global_dir,
             platform,
             channel,
             cert,
@@ -141,19 +146,21 @@ pub fn run() -> Result<()> {
             platform,
             kind,
             channel,
-        } => refresh::run(platform, kind, channel),
-        Commands::Release { spec, kind } => release::run(&spec, kind),
+        } => refresh::run(platform, kind, channel, global_dir.as_deref()),
+        Commands::Release { spec, kind } => release::run(&spec, kind, global_dir.as_deref()),
         Commands::Ci {
             platform,
             channel,
             kind,
             no_upload,
-        } => ci::run(platform, channel, kind, !no_upload),
-        Commands::WarmCache { kind } => ci::warm_cache(kind),
+        } => ci::run(platform, channel, kind, !no_upload, global_dir.as_deref()),
+        Commands::WarmCache { kind } => ci::warm_cache(kind, global_dir.as_deref()),
         Commands::NshVersion => {
             let cwd = env::current_dir()?;
-            let root = config::find_root(&cwd).unwrap_or(cwd);
-            if let Some(tag) = detect::detect_nsh_version(&root) {
+            let app_dir = config::resolve_layout(&cwd, global_dir.as_deref())
+                .map(|l| l.app_dir)
+                .unwrap_or(cwd);
+            if let Some(tag) = detect::detect_nsh_version(&app_dir) {
                 println!("{tag}");
             }
             Ok(())
@@ -176,6 +183,9 @@ struct Cli {
     /// Override the default Apple account name
     #[arg(long, global = true, env = "APPLE_SHIP_ACCOUNT")]
     account: Option<String>,
+    /// Subdirectory containing the app inside the git repository (auto-detected if run inside it)
+    #[arg(long, global = true)]
+    dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }

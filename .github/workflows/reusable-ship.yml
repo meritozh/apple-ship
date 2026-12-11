@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: macos
+      dir:
+        description: Subdirectory containing the app (defaults to repository root)
+        required: false
+        type: string
+        default: ""
       channel:
         description: Signing channel (developer-id, app-store, or adhoc)
         required: false
@@ -52,7 +57,7 @@ jobs:
       - id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "macos-ship-${{ inputs.kind }}"
+          shared-key: "macos-ship-${{ inputs.kind }}-${{ inputs.dir }}"
 
       - name: Metal toolchain
         if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'gpui'
@@ -66,10 +71,11 @@ jobs:
         if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'nsh'
         env:
           INPUT_NSH_VERSION: ${{ inputs.nsh-version }}
+          APP_DIR: ${{ inputs.dir }}
         run: |
           NSH_VER="$INPUT_NSH_VERSION"
           if [ -z "$NSH_VER" ]; then
-            NSH_VER="$(apple-ship nsh-version)"
+            NSH_VER="$(apple-ship nsh-version --dir "$APP_DIR")"
           fi
           if [ -n "$NSH_VER" ] && [ "$NSH_VER" != "latest" ]; then
             case "$NSH_VER" in
@@ -85,7 +91,7 @@ jobs:
 
       - name: Warm Rust build cache
         if: steps.rust-cache.outputs.cache-hit != 'true'
-        run: apple-ship warm-cache --kind "${{ inputs.kind }}"
+        run: apple-ship warm-cache --kind "${{ inputs.kind }}" --dir "${{ inputs.dir }}"
 
   ship:
     name: Ship ${{ inputs.platform }}
@@ -95,6 +101,7 @@ jobs:
     env:
       PLATFORM: ${{ inputs.platform }}
       CHANNEL: ${{ inputs.channel }}
+      APP_DIR: ${{ inputs.dir }}
     steps:
       - uses: actions/checkout@v7
 
@@ -104,7 +111,7 @@ jobs:
       - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "${{ inputs.platform }}-ship-${{ inputs.kind }}"
+          shared-key: "${{ inputs.platform }}-ship-${{ inputs.kind }}-${{ inputs.dir }}"
           save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Metal toolchain
@@ -126,7 +133,7 @@ jobs:
         run: |
           NSH_VER="$INPUT_NSH_VERSION"
           if [ -z "$NSH_VER" ]; then
-            NSH_VER="$(apple-ship nsh-version)"
+            NSH_VER="$(apple-ship nsh-version --dir "$APP_DIR")"
           fi
           if [ -n "$NSH_VER" ] && [ "$NSH_VER" != "latest" ]; then
             case "$NSH_VER" in
@@ -157,7 +164,7 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}"
+        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}" --dir "$APP_DIR"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
