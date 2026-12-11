@@ -275,8 +275,12 @@ impl Vault {
         self.git_run(&["add", "-A"])?;
 
         let has_head = self.git_succeeds(&["rev-parse", "--verify", "HEAD"]);
-        if !has_head {
-            // Ensure branch is named `main` on a brand-new empty vault repo.
+        if !has_head
+            && self
+                .git_output(&["symbolic-ref", "--short", "HEAD"])
+                .is_err()
+        {
+            // Only pick `main` if git didn't already inherit an unborn default branch from origin.
             let _ = self.git_succeeds(&["checkout", "-B", "main"]);
         }
 
@@ -353,6 +357,16 @@ impl Vault {
             .with_context(|| format!("failed to run git clone {}", self.url))?;
         if !output.status.success() {
             bail!("git clone {} failed: {}", self.url, git_stderr(&output));
+        }
+        // If remote HEAD pointed to an unborn branch while main/master has commits, check it out.
+        if !self.git_succeeds(&["rev-parse", "--verify", "HEAD"]) {
+            for candidate in ["main", "master"] {
+                let remote_ref = format!("refs/remotes/origin/{candidate}");
+                if self.git_succeeds(&["show-ref", "--verify", "--quiet", &remote_ref]) {
+                    self.git_run(&["checkout", "-B", candidate, &format!("origin/{candidate}")])?;
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -454,8 +468,12 @@ mod tests {
     use tempfile::tempdir;
 
     fn init_bare_repo(path: &Path) {
+        init_bare_repo_branch(path, "master");
+    }
+
+    fn init_bare_repo_branch(path: &Path, branch: &str) {
         let status = Command::new("git")
-            .args(["init", "--bare"])
+            .args(["init", "--bare", "-b", branch])
             .arg(path)
             .status()
             .unwrap();
