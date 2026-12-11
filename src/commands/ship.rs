@@ -41,12 +41,17 @@ pub fn run(opts: ShipOptions) -> Result<()> {
         opts.sync,
         opts.create_cert,
         opts.upload,
+        None,
     )?;
     println!("ok        artifact ready at {}", artifact.display());
     Ok(())
 }
 
 /// Core Vault-backed shipping flow shared by both local `apple-ship ship` and `apple-ship ci`.
+///
+/// When `wipe_vault_before_build` is `Some(dir)` (used in CI), the checked-out vault directory
+/// is deleted immediately after loading the needed cert(s), profile, and API key into memory /
+/// `TempKeychain` — before invoking any build tool (`cargo`, `nsh`, `xcodebuild`).
 #[allow(clippy::too_many_arguments)]
 pub fn ship_with_vault(
     root: &std::path::Path,
@@ -57,6 +62,7 @@ pub fn ship_with_vault(
     sync_with_asc: bool,
     allow_create_dev_id: bool,
     upload: bool,
+    wipe_vault_before_build: Option<&std::path::Path>,
 ) -> Result<PathBuf> {
     let manifest = vault.read_manifest()?;
     let p8_pem = vault.read_api_key_p8()?;
@@ -64,7 +70,8 @@ pub fn ship_with_vault(
 
     let required_roles = policy::required_cert_roles(platform, channel);
     let mut loaded_certs = Vec::new();
-    let profile_entry = if sync_with_asc {
+
+    let mut profile_entry = if sync_with_asc {
         let asc = vault.asc_client()?;
         for &role in &required_roles {
             let synced = cert::ensure_cert_in_vault(vault, &asc, role, allow_create_dev_id)?;
@@ -139,6 +146,26 @@ pub fn ship_with_vault(
         }
     }
 
+    // If running against an ephemeral CI vault checkout, copy only the single needed profile
+    // out to a temp file and wipe the entire vault directory BEFORE running build scripts.
+    let mut isolated_profile_file: Option<PathBuf> = None;
+    if let Some(vault_dir) = wipe_vault_before_build {
+        if let Some(prof) = profile_entry.as_mut() {
+            let tmp = std::env::var("RUNNER_TEMP")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let dest = tmp.join(format!(
+                "apple-ship-profile-{}-{}",
+                std::process::id(),
+                prof.meta.filename
+            ));
+            std::fs::copy(&prof.profile_path, &dest)?;
+            prof.profile_path = dest.clone();
+            isolated_profile_file = Some(dest);
+        }
+        let _ = std::fs::remove_dir_all(vault_dir);
+    }
+
     let app_identity = app_identity.context("failed to resolve signing identity from vault")?;
     let asc_key = AscKeyCreds {
         key_id: manifest.api_key_id.clone(),
@@ -158,7 +185,11 @@ pub fn ship_with_vault(
         "shipping  {} v{} ({})  platform={platform}  channel={channel}  team={}",
         cfg.product_name, cfg.version, cfg.kind, cfg.team_id
     );
-    let artifact = bundle::ship(root, &cfg, platform, channel, &ctx)?;
+    let build_res = bundle::ship(root, &cfg, platform, channel, &ctx);
+    if let Some(temp_prof) = isolated_profile_file {
+        let _ = std::fs::remove_file(temp_prof);
+    }
+    let artifact = build_res?;
     println!("artifact  {}", artifact.display());
 
     if upload && channel == Channel::AppStore {

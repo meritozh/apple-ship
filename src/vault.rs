@@ -373,6 +373,7 @@ impl Vault {
 
         if let Some(parent) = self.dir.parent() {
             fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         let mut cmd = self.base_git_cmd();
         cmd.args(["clone", &self.url]).arg(&self.dir);

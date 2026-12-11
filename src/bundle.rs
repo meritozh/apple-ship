@@ -123,7 +123,7 @@ fn build_nsh_macos(root: &Path, nsh_out: &Path) -> Result<()> {
     }
     fs::create_dir_all(nsh_out)?;
 
-    let status = Command::new("nsh")
+    let status = build_cmd("nsh")
         .args(["package", "--target", "macos", "--out"])
         .arg(nsh_out)
         .current_dir(root)
@@ -223,7 +223,7 @@ fn ship_native_developer_id(
     if archive.exists() {
         fs::remove_dir_all(&archive)?;
     }
-    let mut archive_cmd = Command::new("xcodebuild");
+    let mut archive_cmd = build_cmd("xcodebuild");
     archive_cmd
         .arg("archive")
         .arg("-scheme")
@@ -293,7 +293,7 @@ fn ship_native_developer_id(
     };
     fs::write(&plist_path, export_plist)?;
 
-    let status = Command::new("xcodebuild")
+    let status = build_cmd("xcodebuild")
         .args([
             "-exportArchive",
             "-archivePath",
@@ -341,7 +341,7 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
 
     match config.kind {
         Kind::Nsh => {
-            let mut cmd = Command::new("nsh");
+            let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "macos", "--format", "pkg", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
@@ -413,7 +413,7 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
             if archive.exists() {
                 fs::remove_dir_all(&archive)?;
             }
-            let mut archive_cmd = Command::new("xcodebuild");
+            let mut archive_cmd = build_cmd("xcodebuild");
             archive_cmd
                 .arg("archive")
                 .arg("-scheme")
@@ -471,7 +471,7 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
                 ),
             )?;
 
-            let status = Command::new("xcodebuild")
+            let status = build_cmd("xcodebuild")
                 .args([
                     "-exportArchive",
                     "-archivePath",
@@ -509,7 +509,7 @@ fn ship_ios_distribution(
 
     match config.kind {
         Kind::Nsh => {
-            let mut cmd = Command::new("nsh");
+            let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "ios", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
@@ -548,7 +548,7 @@ fn ship_ios_distribution(
             if archive.exists() {
                 fs::remove_dir_all(&archive)?;
             }
-            let mut archive_cmd = Command::new("xcodebuild");
+            let mut archive_cmd = build_cmd("xcodebuild");
             archive_cmd
                 .arg("archive")
                 .arg("-scheme")
@@ -612,7 +612,7 @@ fn ship_ios_distribution(
                 ),
             )?;
 
-            let status = Command::new("xcodebuild")
+            let status = build_cmd("xcodebuild")
                 .args([
                     "-exportArchive",
                     "-archivePath",
@@ -650,7 +650,7 @@ fn build_ios_development(
 
     match config.kind {
         Kind::Nsh => {
-            let mut cmd = Command::new("nsh");
+            let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "ios", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
@@ -678,7 +678,7 @@ fn build_ios_development(
             )?;
 
             let derived = out_dir.join("DerivedData");
-            let mut cmd = Command::new("xcodebuild");
+            let mut cmd = build_cmd("xcodebuild");
             cmd.arg("build")
                 .arg("-scheme")
                 .arg(&native.scheme)
@@ -737,7 +737,7 @@ fn build_macos_development(
             Ok(app)
         }
         Kind::Nsh => {
-            let status = Command::new("nsh")
+            let status = build_cmd("nsh")
                 .args(["package", "--target", "macos", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
@@ -754,7 +754,7 @@ fn build_macos_development(
             let native = config.native()?;
             ensure_xcode_project(root, native)?;
             let derived = out_dir.join("DerivedData");
-            let mut cmd = Command::new("xcodebuild");
+            let mut cmd = build_cmd("xcodebuild");
             cmd.arg("build")
                 .arg("-scheme")
                 .arg(&native.scheme)
@@ -824,10 +824,40 @@ fn sign_macos_app_bundle(
     Ok(())
 }
 
+const BUILD_STRIPPED_ENVS: &[&str] = &[
+    "APPLE_VAULT_KEY",
+    "APPLE_VAULT_REPO",
+    "APPLE_API_KEY",
+    "APPLE_API_ISSUER",
+    "APPLE_API_KEY_P8",
+    "APPLE_CERTIFICATE",
+    "APPLE_CERTIFICATE_PASSWORD",
+    "APPLE_CERTIFICATE_APP_STORE",
+    "APPLE_CERTIFICATE_APP_STORE_PASSWORD",
+    "APPLE_CERTIFICATE_INSTALLER",
+    "APPLE_CERTIFICATE_INSTALLER_PASSWORD",
+    "APPLE_CERTIFICATE_MAC_INSTALLER",
+    "APPLE_CERTIFICATE_MAC_INSTALLER_PASSWORD",
+    "APPLE_ID",
+    "APPLE_APP_SPECIFIC_PASSWORD",
+    "APPLE_PASSWORD",
+    "KEYCHAIN_PASSWORD",
+];
+
+/// Prevent third-party build scripts (Cargo build.rs, proc-macros, npm/NSH, Xcode phases)
+/// from reading signing/vault secrets via inherited environment variables.
+fn build_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for key in BUILD_STRIPPED_ENVS {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 fn ensure_xcode_project(root: &Path, native: &NativeConfig) -> Result<()> {
     if native.workspace.is_none() && native.project.is_none() && root.join("project.yml").is_file()
     {
-        let status = Command::new("xcodegen")
+        let status = build_cmd("xcodegen")
             .arg("generate")
             .current_dir(root)
             .status()
@@ -864,7 +894,7 @@ fn find_ext_recursive(dir: &Path, ext: &str) -> Result<PathBuf> {
 
 fn build_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
     let gpui = config.gpui()?;
-    let mut build = Command::new("cargo");
+    let mut build = build_cmd("cargo");
     build.arg("build").arg("--release").current_dir(root);
     if let Some(package) = &gpui.package {
         build.arg("-p").arg(package);

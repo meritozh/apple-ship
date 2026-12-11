@@ -94,6 +94,11 @@ pub fn save_config_at(path: &Path, cfg: &AccountsConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let text = toml::to_string_pretty(cfg).context("failed to serialize config")?;
     fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))

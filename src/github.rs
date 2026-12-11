@@ -36,6 +36,88 @@ pub fn current_repo() -> Result<GhRepo> {
     Ok(GhRepo { name_with_owner })
 }
 
+pub fn default_branch(repo: &str) -> String {
+    let Ok(output) = gh(&["api", &format!("repos/{repo}"), "--jq", ".default_branch"]) else {
+        return "main".to_string();
+    };
+    if !output.status.success() {
+        return "main".to_string();
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if branch.is_empty() {
+        "main".to_string()
+    } else {
+        branch
+    }
+}
+
+/// Restrict the `release` environment to only deploy from `default_branch` and `v*` tags.
+/// Returns `Ok(branch_name)` if applied, or an error if unsupported by the repo's GitHub plan.
+pub fn protect_release_environment(repo: &str) -> Result<String> {
+    let branch = default_branch(repo);
+    let env_path = format!("repos/{repo}/environments/{RELEASE_ENV}");
+    let env_payload = json!({
+        "deployment_branch_policy": {
+            "protected_branches": false,
+            "custom_branch_policies": true
+        }
+    });
+    gh_api_json("PUT", &env_path, &env_payload)?;
+
+    let policies_path =
+        format!("repos/{repo}/environments/{RELEASE_ENV}/deployment-branch-policies");
+    let existing_out = gh(&["api", &policies_path])?;
+    let mut existing: Vec<(String, String)> = Vec::new();
+    if existing_out.status.success() {
+        if let Ok(val) = serde_json::from_slice::<Value>(&existing_out.stdout) {
+            if let Some(arr) = val.get("branch_policies").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let ty = item
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("branch");
+                    if !name.is_empty() {
+                        existing.push((name.to_string(), ty.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    for (name, ty) in [(&branch, "branch"), (&"v*".to_string(), "tag")] {
+        if existing.iter().any(|(n, t)| n == name && t == ty) {
+            continue;
+        }
+        let body = json!({
+            "name": name,
+            "type": ty,
+        });
+        gh_api_json("POST", &policies_path, &body)?;
+    }
+    Ok(branch)
+}
+
+fn gh_api_json(method: &str, path: &str, payload: &Value) -> Result<()> {
+    let mut child = Command::new("gh")
+        .args(["api", "--method", method, path, "--input", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn `gh api {method} {path}`"))?;
+    child
+        .stdin
+        .as_mut()
+        .context("gh stdin")?
+        .write_all(payload.to_string().as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("gh api {method} {path} failed: {}", stderr(&output));
+    }
+    Ok(())
+}
+
 pub fn ensure_environment(repo: &str) -> Result<()> {
     let path = format!("repos/{repo}/environments/{RELEASE_ENV}");
     let output = gh(&["api", "--method", "PUT", &path])?;

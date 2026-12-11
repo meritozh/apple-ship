@@ -117,8 +117,17 @@ fn run_vault_setup(root: &Path, repo: &str, kind: Kind, opts: &Options) -> Resul
     let deploy_private_key =
         ensure_vault_deploy_key(&acc_name, vault.url(), opts.vault_key.as_deref())?;
 
-    // 4. Write only the 2 Vault secrets into the target repo's `release` environment.
+    // 4. Write only the 2 Vault secrets into the target repo's `release` environment
+    //    and restrict the environment to default branch + v* tags when supported.
     github::ensure_environment(repo)?;
+    match github::protect_release_environment(repo) {
+        Ok(branch) => {
+            println!("protect   environment `release` restricted to branch `{branch}` and tag `v*`")
+        }
+        Err(err) => println!(
+            "note      could not set branch/tag restriction on `release` environment: {err}"
+        ),
+    }
     github::set_secret(repo, "APPLE_VAULT_REPO", &vault_ssh_url)?;
     github::set_secret(repo, "APPLE_VAULT_KEY", &deploy_private_key)?;
     println!("secret    APPLE_VAULT_REPO  ({vault_ssh_url})");
@@ -157,6 +166,11 @@ fn ensure_vault_deploy_key(
 
     let keys_dir = account::config_dir()?.join("deploy-keys");
     fs::create_dir_all(&keys_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o700));
+    }
     let priv_path = keys_dir.join(format!("{account_name}.ed25519"));
     let pub_path = keys_dir.join(format!("{account_name}.ed25519.pub"));
 

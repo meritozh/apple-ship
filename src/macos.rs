@@ -283,15 +283,34 @@ pub fn run(cmd: &str, args: &[&str]) -> Result<String> {
     if !output.status.success() {
         bail!(
             "{cmd} {} failed: {}",
-            args.iter()
-                .filter(|a| !looks_secret(a))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" "),
+            redact_args(args).join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn redact_args(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for &arg in args {
+        if redact_next {
+            out.push("***".to_string());
+            redact_next = false;
+            continue;
+        }
+        if matches!(arg, "-P" | "-p" | "--password" | "--key") {
+            out.push(arg.to_string());
+            redact_next = true;
+            continue;
+        }
+        if looks_secret(arg) {
+            out.push("***".to_string());
+        } else {
+            out.push(arg.to_string());
+        }
+    }
+    out
 }
 
 fn run_allow_fail(cmd: &str, args: &[&str]) -> Result<()> {
@@ -654,5 +673,33 @@ mod tests {
     #[test]
     fn empty_env_is_none() {
         assert_eq!(env_nonempty("APPLE_SHIP_TEST_UNSET_VAR_XYZ"), None);
+    }
+
+    #[test]
+    fn redacts_short_passwords_after_secret_flags() {
+        let args = [
+            "import",
+            "cert.p12",
+            "-P",
+            "short",
+            "-p",
+            "pw123",
+            "--password",
+            "abc",
+        ];
+        let redacted = redact_args(&args);
+        assert_eq!(
+            redacted,
+            vec![
+                "import",
+                "cert.p12",
+                "-P",
+                "***",
+                "-p",
+                "***",
+                "--password",
+                "***"
+            ]
+        );
     }
 }

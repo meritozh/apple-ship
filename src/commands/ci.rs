@@ -39,8 +39,17 @@ pub fn run(platform: Platform, channel: Channel, kind: Option<Kind>, upload: boo
         }
         println!("vault     cloning private vault...");
         let vault = Vault::open_with_ssh_key(&vault_repo, &vault_dir, &vault_key)?;
-        let artifact =
-            ship::ship_with_vault(&root, &vault, platform, channel, kind, false, false, upload)?;
+        let artifact = ship::ship_with_vault(
+            &root,
+            &vault,
+            platform,
+            channel,
+            kind,
+            false,
+            false,
+            upload,
+            Some(&vault_dir),
+        )?;
         let _ = fs::remove_dir_all(&vault_dir);
         macos::write_github_output("artifact", &artifact.to_string_lossy())?;
         macos::write_github_output("channel", channel.as_str())?;
