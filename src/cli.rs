@@ -2,7 +2,8 @@ use std::env;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 
 use crate::commands::{account, cert, ci, deploy, device, profile, refresh, release, setup, ship};
 use crate::config;
@@ -155,6 +156,11 @@ pub fn run() -> Result<()> {
             if let Some(tag) = detect::detect_nsh_version(&root) {
                 println!("{tag}");
             }
+            Ok(())
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "apple-ship", &mut std::io::stdout());
             Ok(())
         }
     }
@@ -310,6 +316,12 @@ enum Commands {
     },
     /// Print the NSH CLI release tag (e.g. v0.8.0) matching this repo, if detected
     NshVersion,
+    /// Generate shell completion script (defaults to zsh)
+    Completions {
+        /// Target shell (defaults to zsh)
+        #[arg(value_enum, default_value_t = Shell::Zsh)]
+        shell: Shell,
+    },
 }
 
 #[derive(Subcommand)]
