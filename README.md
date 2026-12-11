@@ -59,7 +59,18 @@ apple-ship profile sync --platform ios --channel app-store
 apple-ship profile sync --platform macos --channel app-store
 ```
 
-## 3. One-Command Real Device Deploy (iOS & macOS)
+## 3. Hot Reload Dev & Real Device Deploy (iOS & macOS)
+
+For NSH apps, run hot reload locally using your Vault's `Apple Development`
+certificate (in a disposable temp keychain, never modifying `login.keychain`):
+
+```bash
+apple-ship dev                          # macOS AppKit host with hot reload + vault signing
+apple-ship dev --platform ios           # iOS Simulator with hot reload
+apple-ship dev --no-hooks -- --fps      # skip pre_build hooks and forward flags to `nsh run`
+```
+
+### One-Command Real Device Deploy
 
 From an app repo (`native` or `nsh` for iOS; `native`, `nsh`, or `gpui` for macOS):
 

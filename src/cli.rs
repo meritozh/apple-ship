@@ -5,7 +5,9 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
-use crate::commands::{account, cert, ci, deploy, device, profile, refresh, release, setup, ship};
+use crate::commands::{
+    account, cert, ci, deploy, dev, device, profile, refresh, release, setup, ship,
+};
 use crate::config;
 use crate::detect;
 use crate::policy::{Channel, Kind, Platform};
@@ -89,6 +91,17 @@ pub fn run() -> Result<()> {
                 create_cert,
             }),
         },
+        Commands::Dev {
+            platform,
+            no_hooks,
+            args,
+        } => dev::run(dev::DevOptions {
+            account: global_account,
+            dir: global_dir,
+            platform,
+            no_hooks,
+            args,
+        }),
         Commands::Deploy {
             platform,
             device,
@@ -215,6 +228,18 @@ enum Commands {
     Profile {
         #[command(subcommand)]
         command: ProfileCommands,
+    },
+    /// Run an NSH app in development mode with hot reload (signed via the vault on macOS)
+    Dev {
+        /// Target platform (macos = AppKit host with vault signing, ios = iOS Simulator)
+        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
+        platform: Platform,
+        /// Skip running apple-ship.toml pre_build hooks
+        #[arg(long)]
+        no_hooks: bool,
+        /// Extra arguments passed directly to `nsh run` (after `--`)
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Build, sign, install, and launch directly on a connected physical device (iOS or macOS)
     Deploy {
