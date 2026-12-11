@@ -115,9 +115,10 @@ pub fn warm_cache(kind: Option<Kind>, explicit_dir: Option<&std::path::Path>) ->
         None => detect::detect_kind(&root)?,
     };
     let config = detect::resolve_config(&root, kind, "")?;
+    let project_manifest = crate::manifest::ProjectManifest::load(&root)?;
     println!(
         "warming   {} v{} ({})",
         config.product_name, config.version, config.kind
     );
-    bundle::warm_cache(&root, &config)
+    bundle::warm_cache(&root, &config, &project_manifest)
 }

@@ -102,6 +102,12 @@ pub struct AscBundleId {
     pub seed_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AscBundleIdCapability {
+    pub id: String,
+    pub capability_type: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AscDevicePlatform {
     Ios,
@@ -318,6 +324,44 @@ impl AscClient {
             .cloned()
             .context("ASC create bundleId response missing `data`")?;
         parse_bundle_id(data)
+    }
+
+    pub fn list_bundle_id_capabilities(
+        &self,
+        bundle_id_resource_id: &str,
+    ) -> Result<Vec<AscBundleIdCapability>> {
+        let path = format!("/v1/bundleIds/{bundle_id_resource_id}/bundleIdCapabilities?limit=200");
+        let items = self.get_paginated_data(&path)?;
+        items.into_iter().map(parse_bundle_id_capability).collect()
+    }
+
+    pub fn enable_bundle_id_capability(
+        &self,
+        bundle_id_resource_id: &str,
+        capability_type: &str,
+    ) -> Result<AscBundleIdCapability> {
+        let body = json!({
+            "data": {
+                "type": "bundleIdCapabilities",
+                "attributes": {
+                    "capabilityType": capability_type,
+                },
+                "relationships": {
+                    "bundleId": {
+                        "data": {
+                            "type": "bundleIds",
+                            "id": bundle_id_resource_id,
+                        }
+                    }
+                }
+            }
+        });
+        let resp: Value = self.post_json("/v1/bundleIdCapabilities", &body)?;
+        let data = resp
+            .get("data")
+            .cloned()
+            .context("ASC enable capability response missing `data`")?;
+        parse_bundle_id_capability(data)
     }
 
     pub fn list_devices(&self, platform: Option<AscDevicePlatform>) -> Result<Vec<AscDevice>> {
@@ -637,6 +681,22 @@ fn parse_bundle_id(item: Value) -> Result<AscBundleId> {
             .get("seedId")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+    })
+}
+
+fn parse_bundle_id_capability(item: Value) -> Result<AscBundleIdCapability> {
+    let id = str_field(&item, "id")?;
+    let attrs = item
+        .get("attributes")
+        .context("bundleIdCapability missing attributes")?;
+    let capability_type = attrs
+        .get("capabilityType")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Ok(AscBundleIdCapability {
+        id,
+        capability_type,
     })
 }
 

@@ -25,16 +25,24 @@ pub struct SigningContext<'a> {
     pub team_id: &'a str,
     pub app_identity: String,
     pub installer_identity: Option<String>,
-    pub profile: Option<VaultProfile>,
+    pub profiles: Vec<VaultProfile>,
     pub asc_key: Option<AscKeyCreds>,
+}
+
+impl SigningContext<'_> {
+    pub fn primary_profile(&self) -> Option<&VaultProfile> {
+        self.profiles.first()
+    }
 }
 
 /// Legacy Developer ID entry point (used when CI runs with legacy APPLE_CERTIFICATE secrets).
 pub fn ship_developer_id(root: &Path, config: &Config) -> Result<PathBuf> {
+    let manifest = crate::manifest::ProjectManifest::load(root)?;
+    manifest.run_pre_build(root, Platform::MacOs, Some(Channel::DeveloperId))?;
     match config.kind {
         Kind::Gpui => ship_gpui_developer_id(root, config, None, None, None),
-        Kind::Nsh => ship_nsh_developer_id(root, config, None, None, None),
-        Kind::Native => ship_native_developer_id(root, config, None, None, None),
+        Kind::Nsh => ship_nsh_developer_id(root, config, None, None, &[], None),
+        Kind::Native => ship_native_developer_id(root, config, None, None, &[], None),
     }
 }
 
@@ -45,7 +53,9 @@ pub fn ship(
     platform: Platform,
     channel: Channel,
     ctx: &SigningContext<'_>,
+    project_manifest: &crate::manifest::ProjectManifest,
 ) -> Result<PathBuf> {
+    project_manifest.run_pre_build(root, platform, Some(channel))?;
     match (platform, channel) {
         (Platform::MacOs, Channel::DeveloperId) => match config.kind {
             Kind::Gpui => ship_gpui_developer_id(
@@ -60,6 +70,7 @@ pub fn ship(
                 config,
                 Some(ctx.app_identity.as_str()),
                 Some(ctx.keychain.path()),
+                &ctx.profiles,
                 ctx.asc_key.as_ref(),
             ),
             Kind::Native => ship_native_developer_id(
@@ -67,6 +78,7 @@ pub fn ship(
                 config,
                 Some(ctx.app_identity.as_str()),
                 Some(ctx.keychain.path()),
+                &ctx.profiles,
                 ctx.asc_key.as_ref(),
             ),
         },
@@ -91,14 +103,21 @@ pub fn build_for_deploy(
     config: &Config,
     platform: Platform,
     ctx: &SigningContext<'_>,
+    project_manifest: &crate::manifest::ProjectManifest,
 ) -> Result<PathBuf> {
+    project_manifest.run_pre_build(root, platform, Some(Channel::Development))?;
     match platform {
         Platform::Ios => build_ios_development(root, config, ctx),
         Platform::MacOs => build_macos_development(root, config, ctx),
     }
 }
 
-pub fn warm_cache(root: &Path, config: &Config) -> Result<()> {
+pub fn warm_cache(
+    root: &Path,
+    config: &Config,
+    project_manifest: &crate::manifest::ProjectManifest,
+) -> Result<()> {
+    project_manifest.run_pre_build(root, Platform::MacOs, None)?;
     match config.kind {
         Kind::Gpui => {
             build_gpui(root, config)?;
@@ -107,7 +126,7 @@ pub fn warm_cache(root: &Path, config: &Config) -> Result<()> {
         Kind::Nsh => {
             let out_dir = root.join("target/apple-ship");
             let nsh_out = out_dir.join("nsh-out");
-            build_nsh_macos(root, &nsh_out)?;
+            build_nsh_macos(root, &nsh_out, None, &[])?;
             if out_dir.exists() {
                 let _ = fs::remove_dir_all(&out_dir);
             }
@@ -117,15 +136,27 @@ pub fn warm_cache(root: &Path, config: &Config) -> Result<()> {
     }
 }
 
-fn build_nsh_macos(root: &Path, nsh_out: &Path) -> Result<()> {
+fn build_nsh_macos(
+    root: &Path,
+    nsh_out: &Path,
+    sign_identity: Option<&str>,
+    profiles: &[VaultProfile],
+) -> Result<()> {
     if nsh_out.exists() {
         fs::remove_dir_all(nsh_out)?;
     }
     fs::create_dir_all(nsh_out)?;
 
-    let status = build_cmd("nsh")
-        .args(["package", "--target", "macos", "--out"])
-        .arg(nsh_out)
+    let mut cmd = build_cmd("nsh");
+    cmd.args(["package", "--target", "macos", "--out"])
+        .arg(nsh_out);
+    if let Some(id) = sign_identity {
+        cmd.arg("--sign").arg(id);
+    }
+    for prof in profiles {
+        cmd.arg("--profile").arg(&prof.profile_path);
+    }
+    let status = cmd
         .current_dir(root)
         .status()
         .context("nsh package --target macos")?;
@@ -161,6 +192,7 @@ fn ship_nsh_developer_id(
     config: &Config,
     explicit_identity: Option<&str>,
     keychain: Option<&Path>,
+    profiles: &[VaultProfile],
     asc_key: Option<&AscKeyCreds>,
 ) -> Result<PathBuf> {
     let nsh = config.nsh()?;
@@ -170,24 +202,32 @@ fn ship_nsh_developer_id(
     if updater_dir.exists() {
         fs::remove_dir_all(&updater_dir)?;
     }
-    build_nsh_macos(root, &nsh_out)?;
-
-    let app = find_ext_recursive(&nsh_out, "app")
-        .or_else(|_| find_ext_recursive(&root.join(".nsh/out"), "app"))
-        .or_else(|_| find_ext_recursive(&root.join("dist"), "app"))?;
-
-    let plist_path = app.join("Contents/Info.plist");
-    if plist_path.is_file() {
-        stamp::write_plist_versions(&plist_path, &config.version, config.build)?;
-    }
 
     let identity = match explicit_identity {
         Some(id) => id.to_string(),
         None => find_identity(Channel::DeveloperId, &config.team_id)?,
     };
-    let entitlements = entitlements_path(root, &out_dir, nsh.entitlements.as_deref())?;
 
-    sign_macos_app_bundle(&app, &identity, &entitlements, keychain)?;
+    if profiles.is_empty() {
+        build_nsh_macos(root, &nsh_out, None, &[])?;
+    } else {
+        // When direct provisioning profiles / extensions are present, let `nsh package`
+        // embed all profiles and sign the app + extensions with their exact `nsh.json` entitlements.
+        build_nsh_macos(root, &nsh_out, Some(&identity), profiles)?;
+    }
+
+    let app = find_ext_recursive(&nsh_out, "app")
+        .or_else(|_| find_ext_recursive(&root.join(".nsh/out"), "app"))
+        .or_else(|_| find_ext_recursive(&root.join("dist"), "app"))?;
+
+    if profiles.is_empty() {
+        let plist_path = app.join("Contents/Info.plist");
+        if plist_path.is_file() {
+            stamp::write_plist_versions(&plist_path, &config.version, config.build)?;
+        }
+        let entitlements = entitlements_path(root, &out_dir, nsh.entitlements.as_deref())?;
+        sign_macos_app_bundle(&app, &identity, &entitlements, keychain)?;
+    }
 
     let dmg = out_dir.join(format!("{}.dmg", config.product_name));
     create_dmg(&app, &dmg, &config.product_name)?;
@@ -234,15 +274,16 @@ fn prepare_nsh_updater_assets(
         } else {
             "x86_64"
         };
-        archive_names.push(format!("{safe_name}-{}-macos-{arch}.tar.gz", config.version));
+        archive_names.push(format!(
+            "{safe_name}-{}-macos-{arch}.tar.gz",
+            config.version
+        ));
     }
 
     let app_parent = app
         .parent()
         .context("packaged .app has no parent directory")?;
-    let app_name = app
-        .file_name()
-        .context("packaged .app has no file name")?;
+    let app_name = app.file_name().context("packaged .app has no file name")?;
 
     let mut archives = Vec::with_capacity(archive_names.len());
     for (idx, name) in archive_names.iter().enumerate() {
@@ -290,7 +331,10 @@ fn prepare_nsh_updater_assets(
         let tmp = std::env::var("RUNNER_TEMP")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
-        let key_path = tmp.join(format!("apple-ship-nsh-updater-{}.secret", std::process::id()));
+        let key_path = tmp.join(format!(
+            "apple-ship-nsh-updater-{}.secret",
+            std::process::id()
+        ));
         fs::write(&key_path, key_material)?;
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
         cmd.arg("--key").arg(&key_path);
@@ -370,10 +414,14 @@ fn ship_native_developer_id(
     config: &Config,
     explicit_identity: Option<&str>,
     keychain: Option<&Path>,
+    profiles: &[VaultProfile],
     asc_key: Option<&AscKeyCreds>,
 ) -> Result<PathBuf> {
     let native = config.native()?;
     ensure_xcode_project(root, native)?;
+    if !profiles.is_empty() {
+        install_all_profiles_for_xcode(profiles, Platform::MacOs)?;
+    }
 
     let archive = root.join("build/apple-ship.xcarchive");
     if archive.exists() {
@@ -482,8 +530,7 @@ fn ship_native_developer_id(
 
 fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) -> Result<PathBuf> {
     let profile = ctx
-        .profile
-        .as_ref()
+        .primary_profile()
         .context("Mac App Store build requires a MAC_APP_STORE provisioning profile")?;
     let installer_identity = ctx
         .installer_identity
@@ -501,10 +548,11 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
             cmd.args(["package", "--target", "macos", "--format", "pkg", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
-                .arg(&ctx.app_identity)
-                .arg("--profile")
-                .arg(&profile.profile_path)
-                .arg("--installer-sign")
+                .arg(&ctx.app_identity);
+            for prof in &ctx.profiles {
+                cmd.arg("--profile").arg(&prof.profile_path);
+            }
+            cmd.arg("--installer-sign")
                 .arg(installer_identity)
                 .arg("--id")
                 .arg(&config.bundle_id)
@@ -559,11 +607,7 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
         Kind::Native => {
             let native = config.native()?;
             ensure_xcode_project(root, native)?;
-            macos::install_profile_to_xcode(
-                &profile.profile_path,
-                &profile.meta.uuid,
-                Platform::MacOs.profile_extension(),
-            )?;
+            install_all_profiles_for_xcode(&ctx.profiles, Platform::MacOs)?;
 
             let archive = root.join("build/apple-ship-mas.xcarchive");
             if archive.exists() {
@@ -617,13 +661,13 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
     <string>{installer_identity}</string>
     <key>provisioningProfiles</key>
     <dict>
-        <key>{}</key>
-        <string>{}</string>
-    </dict>
+{}    </dict>
 </dict>
 </plist>
 "#,
-                    ctx.team_id, ctx.app_identity, config.bundle_id, profile.meta.uuid
+                    ctx.team_id,
+                    ctx.app_identity,
+                    format_provisioning_profiles_dict(&ctx.profiles)
                 ),
             )?;
 
@@ -654,8 +698,7 @@ fn ship_ios_distribution(
     ctx: &SigningContext<'_>,
 ) -> Result<PathBuf> {
     let profile = ctx
-        .profile
-        .as_ref()
+        .primary_profile()
         .context("iOS distribution build requires a provisioning profile")?;
     let out_dir = root.join(format!("target/apple-ship/ios-{}", channel.as_str()));
     if out_dir.exists() {
@@ -669,10 +712,11 @@ fn ship_ios_distribution(
             cmd.args(["package", "--target", "ios", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
-                .arg(&ctx.app_identity)
-                .arg("--profile")
-                .arg(&profile.profile_path)
-                .arg("--id")
+                .arg(&ctx.app_identity);
+            for prof in &ctx.profiles {
+                cmd.arg("--profile").arg(&prof.profile_path);
+            }
+            cmd.arg("--id")
                 .arg(&config.bundle_id)
                 .arg("--app-version")
                 .arg(&config.version);
@@ -691,11 +735,7 @@ fn ship_ios_distribution(
         Kind::Native => {
             let native = config.native()?;
             ensure_xcode_project(root, native)?;
-            macos::install_profile_to_xcode(
-                &profile.profile_path,
-                &profile.meta.uuid,
-                Platform::Ios.profile_extension(),
-            )?;
+            install_all_profiles_for_xcode(&ctx.profiles, Platform::Ios)?;
 
             let archive = root.join(format!(
                 "build/apple-ship-ios-{}.xcarchive",
@@ -758,13 +798,13 @@ fn ship_ios_distribution(
     <string>{}</string>
     <key>provisioningProfiles</key>
     <dict>
-        <key>{}</key>
-        <string>{}</string>
-    </dict>
+{}    </dict>
 </dict>
 </plist>
 "#,
-                    ctx.team_id, ctx.app_identity, config.bundle_id, profile.meta.uuid
+                    ctx.team_id,
+                    ctx.app_identity,
+                    format_provisioning_profiles_dict(&ctx.profiles)
                 ),
             )?;
 
@@ -795,8 +835,7 @@ fn build_ios_development(
     ctx: &SigningContext<'_>,
 ) -> Result<PathBuf> {
     let profile = ctx
-        .profile
-        .as_ref()
+        .primary_profile()
         .context("iOS device deployment requires an IOS_APP_DEVELOPMENT provisioning profile")?;
     let out_dir = root.join("target/apple-ship/ios-dev");
     if out_dir.exists() {
@@ -810,11 +849,11 @@ fn build_ios_development(
             cmd.args(["package", "--target", "ios", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
-                .arg(&ctx.app_identity)
-                .arg("--profile")
-                .arg(&profile.profile_path)
-                .arg("--id")
-                .arg(&config.bundle_id);
+                .arg(&ctx.app_identity);
+            for prof in &ctx.profiles {
+                cmd.arg("--profile").arg(&prof.profile_path);
+            }
+            cmd.arg("--id").arg(&config.bundle_id);
             let status = cmd
                 .current_dir(root)
                 .status()
@@ -827,11 +866,7 @@ fn build_ios_development(
         Kind::Native => {
             let native = config.native()?;
             ensure_xcode_project(root, native)?;
-            macos::install_profile_to_xcode(
-                &profile.profile_path,
-                &profile.meta.uuid,
-                Platform::Ios.profile_extension(),
-            )?;
+            install_all_profiles_for_xcode(&ctx.profiles, Platform::Ios)?;
 
             let derived = out_dir.join("DerivedData");
             let mut cmd = build_cmd("xcodebuild");
@@ -893,11 +928,15 @@ fn build_macos_development(
             Ok(app)
         }
         Kind::Nsh => {
-            let status = build_cmd("nsh")
-                .args(["package", "--target", "macos", "--out"])
+            let mut cmd = build_cmd("nsh");
+            cmd.args(["package", "--target", "macos", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
-                .arg(&ctx.app_identity)
+                .arg(&ctx.app_identity);
+            for prof in &ctx.profiles {
+                cmd.arg("--profile").arg(&prof.profile_path);
+            }
+            let status = cmd
                 .current_dir(root)
                 .status()
                 .context("nsh package --target macos")?;
@@ -923,12 +962,8 @@ fn build_macos_development(
                 .arg(format!("DEVELOPMENT_TEAM={}", ctx.team_id))
                 .arg("CODE_SIGN_STYLE=Manual")
                 .arg(format!("CODE_SIGN_IDENTITY={}", ctx.app_identity));
-            if let Some(profile) = &ctx.profile {
-                macos::install_profile_to_xcode(
-                    &profile.profile_path,
-                    &profile.meta.uuid,
-                    Platform::MacOs.profile_extension(),
-                )?;
+            if let Some(profile) = ctx.primary_profile() {
+                install_all_profiles_for_xcode(&ctx.profiles, Platform::MacOs)?;
                 cmd.arg(format!(
                     "PROVISIONING_PROFILE_SPECIFIER={}",
                     profile.meta.name
@@ -980,7 +1015,26 @@ fn sign_macos_app_bundle(
     Ok(())
 }
 
-const BUILD_STRIPPED_ENVS: &[&str] = &[
+fn format_provisioning_profiles_dict(profiles: &[VaultProfile]) -> String {
+    let mut entries = String::new();
+    for prof in profiles {
+        entries.push_str(&format!(
+            "        <key>{}</key>\n        <string>{}</string>\n",
+            prof.meta.bundle_id, prof.meta.uuid
+        ));
+    }
+    entries
+}
+
+fn install_all_profiles_for_xcode(profiles: &[VaultProfile], platform: Platform) -> Result<()> {
+    let ext = platform.profile_extension();
+    for prof in profiles {
+        macos::install_profile_to_xcode(&prof.profile_path, &prof.meta.uuid, ext)?;
+    }
+    Ok(())
+}
+
+pub(crate) const BUILD_STRIPPED_ENVS: &[&str] = &[
     "APPLE_VAULT_KEY",
     "APPLE_VAULT_REPO",
     "APPLE_API_KEY",

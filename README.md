@@ -114,6 +114,40 @@ apple-ship refresh --platform macos
 apple-ship refresh --platform ios
 ```
 
+## Optional `apple-ship.toml` (Hooks, Extensions & Capabilities)
+
+Simple apps need no config file. For apps that require pre-build scripts, App
+Extensions (e.g. Network Extension), or restricted capabilities, place an
+`apple-ship.toml` in the app directory:
+
+```toml
+[hooks]
+pre_build = [
+  "./scripts/fetch-core.sh",
+  "./scripts/build-extensions.sh",
+]
+# Optional platform-specific hooks:
+# pre_build_macos = [...]
+# pre_build_ios = [...]
+
+[capabilities]
+app_groups = ["group.com.example.app"]
+network_extension = true
+# extra = ["ICLOUD", "PUSH_NOTIFICATIONS"]
+
+[[extensions]]
+bundle_id = "com.example.app.PacketTunnel"
+name = "Example Tunnel"
+info_plists = [
+  "apple/PacketTunnel/Info-iOS.plist",
+  "apple/PacketTunnel/Info-macOS.plist",
+]
+```
+
+- `hooks.pre_build` runs before every `deploy`, `ship`, `ci`, and `warm-cache` build (with `APPLE_SHIP_PLATFORM` / `APPLE_SHIP_CHANNEL` set and signing secrets stripped).
+- `capabilities` are auto-enabled on Bundle IDs via App Store Connect API (and also auto-inferred from `nsh.json` entitlements); macOS `developer-id` automatically switches to `MAC_APP_DIRECT` profiles when restricted capabilities or extensions are present.
+- `[[extensions]]` automatically sync additional Bundle IDs/profiles, pass all `--profile` flags to `nsh package` / `xcodebuild`, and keep extension `Info.plist` versions in sync during `apple-ship release`.
+
 ## Release
 
 Bump the version in `Cargo.toml` / `nsh.json` / `project.yml`, commit, tag, and push:

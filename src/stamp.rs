@@ -7,11 +7,24 @@ use crate::config::Config;
 use crate::policy::Kind;
 
 pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
-    match config.kind {
-        Kind::Gpui => stamp_gpui(root, config),
-        Kind::Nsh => stamp_nsh(root, config),
-        Kind::Native => stamp_native(root, config),
+    let mut changed = match config.kind {
+        Kind::Gpui => stamp_gpui(root, config)?,
+        Kind::Nsh => stamp_nsh(root, config)?,
+        Kind::Native => stamp_native(root, config)?,
+    };
+    let manifest = crate::manifest::ProjectManifest::load(root)?;
+    for ext in &manifest.extensions {
+        for rel in &ext.info_plists {
+            let plist_path = root.join(rel);
+            if plist_path.is_file() {
+                write_plist_versions(&plist_path, &config.version, config.build)?;
+                if !changed.contains(&plist_path) {
+                    changed.push(plist_path);
+                }
+            }
+        }
     }
+    Ok(changed)
 }
 
 fn stamp_nsh(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {

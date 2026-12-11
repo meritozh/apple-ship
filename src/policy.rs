@@ -156,9 +156,20 @@ pub fn required_cert_roles(platform: Platform, channel: Channel) -> Vec<CertRole
     }
 }
 
+#[allow(dead_code)]
 pub fn profile_type(platform: Platform, channel: Channel) -> Option<AscProfileType> {
+    profile_type_for(platform, channel, false)
+}
+
+pub fn profile_type_for(
+    platform: Platform,
+    channel: Channel,
+    needs_direct_profile: bool,
+) -> Option<AscProfileType> {
     match (platform, channel) {
-        (Platform::MacOs, Channel::DeveloperId) => None,
+        (Platform::MacOs, Channel::DeveloperId) => {
+            needs_direct_profile.then_some(AscProfileType::MacAppDirect)
+        }
         (Platform::MacOs, Channel::AppStore) => Some(AscProfileType::MacAppStore),
         (Platform::MacOs, Channel::Development) => Some(AscProfileType::MacAppDevelopment),
         (Platform::MacOs, Channel::Adhoc) => None,

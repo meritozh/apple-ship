@@ -10,6 +10,7 @@ use crate::commands::{cert, profile};
 use crate::config;
 use crate::detect;
 use crate::macos::{self, TempKeychain};
+use crate::manifest::ProjectManifest;
 use crate::policy::{self, Channel, Kind, Platform};
 use crate::vault::{self, Vault};
 
@@ -52,8 +53,8 @@ pub fn run(opts: ShipOptions) -> Result<()> {
 /// Core Vault-backed shipping flow shared by both local `apple-ship ship` and `apple-ship ci`.
 ///
 /// When `wipe_vault_before_build` is `Some(dir)` (used in CI), the checked-out vault directory
-/// is deleted immediately after loading the needed cert(s), profile, and API key into memory /
-/// `TempKeychain` — before invoking any build tool (`cargo`, `nsh`, `xcodebuild`).
+/// is deleted immediately after loading the needed cert(s), profiles, and API key into memory /
+/// `TempKeychain` — before invoking any build tool (`cargo`, `nsh`, `xcodebuild`) or hooks.
 #[allow(clippy::too_many_arguments)]
 pub fn ship_with_vault(
     root: &std::path::Path,
@@ -69,29 +70,26 @@ pub fn ship_with_vault(
     let manifest = vault.read_manifest()?;
     let p8_pem = vault.read_api_key_p8()?;
     let cfg = detect::resolve_config(root, kind, &manifest.team_id)?;
+    let project_manifest = ProjectManifest::load(root)?;
 
     let required_roles = policy::required_cert_roles(platform, channel);
     let mut loaded_certs = Vec::new();
 
-    let mut profile_entry = if sync_with_asc {
+    let mut profiles = if sync_with_asc {
         let asc = vault.asc_client()?;
         for &role in &required_roles {
             let synced = cert::ensure_cert_in_vault(vault, &asc, role, allow_create_dev_id)?;
             loaded_certs.push((role, synced.vault_cert));
         }
-        if policy::profile_type(platform, channel).is_some() {
-            Some(profile::ensure_profile_in_vault(
-                vault,
-                &asc,
-                platform,
-                channel,
-                &cfg.bundle_id,
-                &cfg.product_name,
-                allow_create_dev_id,
-            )?)
-        } else {
-            None
-        }
+        profile::ensure_all_profiles_in_vault(
+            vault,
+            &asc,
+            platform,
+            channel,
+            &cfg,
+            &project_manifest,
+            allow_create_dev_id,
+        )?
     } else {
         // Read-only vault mode (e.g. CI with read-only deploy key): read directly from Vault.
         let all_certs = vault.list_certs()?;
@@ -109,18 +107,7 @@ pub fn ship_with_vault(
                 })?;
             loaded_certs.push((role, found));
         }
-        if policy::profile_type(platform, channel).is_some() {
-            let found = profile::find_vault_profile(vault, platform, channel, &cfg.bundle_id)?
-                .with_context(|| {
-                    format!(
-                        "vault is missing {platform} {channel} profile for `{}`. Run `apple-ship profile sync --platform {platform} --channel {channel}` locally first.",
-                        cfg.bundle_id
-                    )
-                })?;
-            Some(found)
-        } else {
-            None
-        }
+        profile::find_all_vault_profiles(vault, platform, channel, &cfg, &project_manifest)?
     };
 
     // Create a disposable temporary keychain (never modifies login.keychain).
@@ -129,26 +116,7 @@ pub fn ship_with_vault(
     let mut installer_identity = None;
 
     for (role, vc) in &loaded_certs {
-        if let Some(single_bytes) =
-            crate::cert::extract_single_identity_p12(&vc.p12_path, &vc.meta.password, &vc.meta.serial)?
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let tmp = std::env::var("RUNNER_TEMP")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| std::env::temp_dir());
-            let single_path = tmp.join(format!(
-                "apple-ship-single-{}-{}.p12",
-                std::process::id(),
-                vc.meta.serial
-            ));
-            std::fs::write(&single_path, single_bytes)?;
-            let _ = std::fs::set_permissions(&single_path, std::fs::Permissions::from_mode(0o600));
-            let res = keychain.import_p12_file(&single_path, &vc.meta.password);
-            let _ = std::fs::remove_file(&single_path);
-            res?;
-        } else {
-            keychain.import_p12_file(&vc.p12_path, &vc.meta.password)?;
-        }
+        import_vault_cert(&keychain, vc)?;
         let prefix = match role {
             CertRole::DeveloperIdApplication => "Developer ID Application:",
             CertRole::AppleDistribution => "Apple Distribution:",
@@ -172,14 +140,14 @@ pub fn ship_with_vault(
         }
     }
 
-    // If running against an ephemeral CI vault checkout, copy only the single needed profile
-    // out to a temp file and wipe the entire vault directory BEFORE running build scripts.
-    let mut isolated_profile_file: Option<PathBuf> = None;
+    // If running against an ephemeral CI vault checkout, copy only the needed profile(s)
+    // out to temp files and wipe the entire vault directory BEFORE running hooks / build scripts.
+    let mut isolated_profile_files: Vec<PathBuf> = Vec::new();
     if let Some(vault_dir) = wipe_vault_before_build {
-        if let Some(prof) = profile_entry.as_mut() {
-            let tmp = std::env::var("RUNNER_TEMP")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| std::env::temp_dir());
+        let tmp = std::env::var("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        for prof in &mut profiles {
             let dest = tmp.join(format!(
                 "apple-ship-profile-{}-{}",
                 std::process::id(),
@@ -187,7 +155,7 @@ pub fn ship_with_vault(
             ));
             std::fs::copy(&prof.profile_path, &dest)?;
             prof.profile_path = dest.clone();
-            isolated_profile_file = Some(dest);
+            isolated_profile_files.push(dest);
         }
         let _ = std::fs::remove_dir_all(vault_dir);
     }
@@ -203,7 +171,7 @@ pub fn ship_with_vault(
         team_id: &manifest.team_id,
         app_identity,
         installer_identity,
-        profile: profile_entry,
+        profiles,
         asc_key: Some(asc_key),
     };
 
@@ -211,8 +179,8 @@ pub fn ship_with_vault(
         "shipping  {} v{} ({})  platform={platform}  channel={channel}  team={}",
         cfg.product_name, cfg.version, cfg.kind, cfg.team_id
     );
-    let build_res = bundle::ship(root, &cfg, platform, channel, &ctx);
-    if let Some(temp_prof) = isolated_profile_file {
+    let build_res = bundle::ship(root, &cfg, platform, channel, &ctx, &project_manifest);
+    for temp_prof in isolated_profile_files {
         let _ = std::fs::remove_file(temp_prof);
     }
     let artifact = build_res?;
@@ -234,4 +202,28 @@ pub fn ship_with_vault(
     }
 
     Ok(artifact)
+}
+
+pub fn import_vault_cert(keychain: &TempKeychain, vc: &crate::vault::VaultCert) -> Result<()> {
+    if let Some(single_bytes) =
+        crate::cert::extract_single_identity_p12(&vc.p12_path, &vc.meta.password, &vc.meta.serial)?
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::var("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let single_path = tmp.join(format!(
+            "apple-ship-single-{}-{}.p12",
+            std::process::id(),
+            vc.meta.serial
+        ));
+        std::fs::write(&single_path, single_bytes)?;
+        let _ = std::fs::set_permissions(&single_path, std::fs::Permissions::from_mode(0o600));
+        let res = keychain.import_p12_file(&single_path, &vc.meta.password);
+        let _ = std::fs::remove_file(&single_path);
+        res?;
+    } else {
+        keychain.import_p12_file(&vc.p12_path, &vc.meta.password)?;
+    }
+    Ok(())
 }

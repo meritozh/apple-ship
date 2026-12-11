@@ -457,10 +457,7 @@ fn build_p12_from_pem(key_pem: &str, cert_pem: &str, password: &str) -> Result<V
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "apple-ship-p12-{}-{nonce}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("apple-ship-p12-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&dir)?;
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     let key_path = dir.join("private.key");
@@ -1152,7 +1149,11 @@ mod tests {
         if openssl_pkcs12_needs_legacy(&openssl_version_line().unwrap()) {
             args.push("-legacy".to_string());
         }
-        assert!(Command::new("openssl").args(&args).status().unwrap().success());
+        assert!(Command::new("openssl")
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
 
         let repacked = extract_single_identity_p12(&multi_p12, "secret123", "11223344")
             .unwrap()

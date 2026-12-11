@@ -104,17 +104,17 @@ fn run_vault_setup(
         );
     }
 
-    // 2. Sync required provisioning profile into Vault (e.g., macOS/iOS App Store, iOS AdHoc).
-    if policy::profile_type(opts.platform, opts.channel).is_some() {
-        let prof = cmd_profile::ensure_profile_in_vault(
-            &vault,
-            &asc_client,
-            opts.platform,
-            opts.channel,
-            &resolved.bundle_id,
-            &resolved.product_name,
-            opts.create_cert,
-        )?;
+    // 2. Sync required provisioning profile(s) into Vault (main app + extensions, including MAC_APP_DIRECT if needed).
+    let project_manifest = crate::manifest::ProjectManifest::load(&layout.app_dir)?;
+    for prof in cmd_profile::ensure_all_profiles_in_vault(
+        &vault,
+        &asc_client,
+        opts.platform,
+        opts.channel,
+        &resolved,
+        &project_manifest,
+        opts.create_cert,
+    )? {
         println!(
             "profile   {:<6} {:<12} {}  uuid={}  ok",
             prof.meta.platform, prof.meta.channel, prof.meta.bundle_id, prof.meta.uuid

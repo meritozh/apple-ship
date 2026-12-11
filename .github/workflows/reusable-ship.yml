@@ -106,6 +106,7 @@ jobs:
         if: steps.rust-cache.outputs.cache-hit != 'true' || (inputs.kind == 'nsh' && steps.nsh-cache.outputs.cache-hit != 'true')
         env:
           APPLE_SHIP_DIR: ${{ inputs.dir }}
+          GH_TOKEN: ${{ github.token }}
         run: apple-ship warm-cache --kind "${{ inputs.kind }}"
 
   ship:
@@ -195,6 +196,7 @@ jobs:
           APPLE_VAULT_REPO: ${{ secrets.APPLE_VAULT_REPO }}
           APPLE_VAULT_KEY: ${{ secrets.APPLE_VAULT_KEY }}
           NSH_UPDATER_KEY: ${{ secrets.NSH_UPDATER_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}"
 
       - name: Upload artifact

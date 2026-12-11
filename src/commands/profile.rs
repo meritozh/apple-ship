@@ -8,9 +8,10 @@ use base64::Engine;
 use crate::account;
 use crate::asc::{AscBundleId, AscClient, AscDevicePlatform, CreateProfileRequest};
 use crate::commands::cert;
-use crate::config;
+use crate::config::{self, Config};
 use crate::detect;
 use crate::macos;
+use crate::manifest::{CapabilitiesConfig, ProjectManifest};
 use crate::policy::{self, Channel, Kind, Platform};
 use crate::vault::{Vault, VaultProfile, VaultProfileMeta};
 
@@ -95,10 +96,21 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
     let manifest = vault.read_manifest()?;
     let asc = vault.asc_client()?;
 
-    let (bundle_id, app_name) = match opts.bundle_id {
+    let synced_profiles = match opts.bundle_id {
         Some(bid) => {
             let name = opts.app_name.unwrap_or_else(|| bid.clone());
-            (bid, name)
+            let p = ensure_profile_in_vault_detailed(
+                &vault,
+                &asc,
+                opts.platform,
+                opts.channel,
+                &bid,
+                &name,
+                None,
+                opts.platform == Platform::MacOs && opts.channel == Channel::DeveloperId,
+                opts.create_cert,
+            )?;
+            vec![p]
         }
         None => {
             let cwd = env::current_dir()?;
@@ -107,49 +119,144 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
                 Some(k) => k,
                 None => detect::detect_kind(&layout.app_dir)?,
             };
-            let cfg = detect::resolve_config(&layout.app_dir, kind, &manifest.team_id)?;
-            (cfg.bundle_id, opts.app_name.unwrap_or(cfg.product_name))
+            let mut cfg = detect::resolve_config(&layout.app_dir, kind, &manifest.team_id)?;
+            if let Some(override_name) = opts.app_name {
+                cfg.product_name = override_name;
+            }
+            let project_manifest = ProjectManifest::load(&layout.app_dir)?;
+            let profiles = ensure_all_profiles_in_vault(
+                &vault,
+                &asc,
+                opts.platform,
+                opts.channel,
+                &cfg,
+                &project_manifest,
+                opts.create_cert,
+            )?;
+            if profiles.is_empty() {
+                bail!(
+                    "platform `{}` with channel `{}` does not require a provisioning profile for this project",
+                    opts.platform,
+                    opts.channel
+                );
+            }
+            profiles
         }
     };
 
-    let profile = ensure_profile_in_vault(
-        &vault,
-        &asc,
-        opts.platform,
-        opts.channel,
-        &bundle_id,
-        &app_name,
-        opts.create_cert,
-    )?;
+    for profile in &synced_profiles {
+        println!(
+            "profile   {:<6} {:<12} {}  uuid={}  ok",
+            profile.meta.platform, profile.meta.channel, profile.meta.bundle_id, profile.meta.uuid
+        );
 
-    println!(
-        "profile   {:<6} {:<12} {}  uuid={}  ok",
-        profile.meta.platform, profile.meta.channel, profile.meta.bundle_id, profile.meta.uuid
-    );
-
-    if opts.install {
-        let installed = macos::install_profile_to_xcode(
-            &profile.profile_path,
-            &profile.meta.uuid,
-            opts.platform.profile_extension(),
-        )?;
-        for path in installed {
-            println!("installed {}", path.display());
+        if opts.install {
+            let installed = macos::install_profile_to_xcode(
+                &profile.profile_path,
+                &profile.meta.uuid,
+                opts.platform.profile_extension(),
+            )?;
+            for path in installed {
+                println!("installed {}", path.display());
+            }
         }
     }
     Ok(())
 }
 
-pub fn ensure_profile_in_vault(
+/// Sync the primary app profile plus every declared extension profile in `project_manifest`.
+pub fn ensure_all_profiles_in_vault(
+    vault: &Vault,
+    asc: &AscClient,
+    platform: Platform,
+    channel: Channel,
+    cfg: &Config,
+    project_manifest: &ProjectManifest,
+    allow_create_dev_id: bool,
+) -> Result<Vec<VaultProfile>> {
+    let needs_direct = project_manifest.needs_direct_profile();
+    if policy::profile_type_for(platform, channel, needs_direct).is_none() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    let main_caps =
+        (!project_manifest.capabilities.is_empty()).then_some(&project_manifest.capabilities);
+    out.push(ensure_profile_in_vault_detailed(
+        vault,
+        asc,
+        platform,
+        channel,
+        &cfg.bundle_id,
+        &cfg.product_name,
+        main_caps,
+        needs_direct,
+        allow_create_dev_id,
+    )?);
+
+    for ext in &project_manifest.extensions {
+        let ext_name = ext.name.as_deref().unwrap_or(&ext.bundle_id);
+        let ext_caps = project_manifest.capabilities_for_extension(ext);
+        let ext_caps_ref = (!ext_caps.is_empty()).then_some(&ext_caps);
+        out.push(ensure_profile_in_vault_detailed(
+            vault,
+            asc,
+            platform,
+            channel,
+            &ext.bundle_id,
+            ext_name,
+            ext_caps_ref,
+            needs_direct,
+            allow_create_dev_id,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Look up the primary app profile plus every declared extension profile from Vault (read-only CI mode).
+pub fn find_all_vault_profiles(
+    vault: &Vault,
+    platform: Platform,
+    channel: Channel,
+    cfg: &Config,
+    project_manifest: &ProjectManifest,
+) -> Result<Vec<VaultProfile>> {
+    let needs_direct = project_manifest.needs_direct_profile();
+    if policy::profile_type_for(platform, channel, needs_direct).is_none() {
+        return Ok(Vec::new());
+    }
+
+    let mut bundle_ids = vec![cfg.bundle_id.as_str()];
+    for ext in &project_manifest.extensions {
+        bundle_ids.push(ext.bundle_id.as_str());
+    }
+
+    let mut out = Vec::with_capacity(bundle_ids.len());
+    for bid in bundle_ids {
+        let found = find_vault_profile(vault, platform, channel, bid)?.with_context(|| {
+            format!(
+                "vault is missing {platform} {channel} profile for `{bid}`. Run `apple-ship profile sync --platform {platform} --channel {channel}` locally first."
+            )
+        })?;
+        out.push(found);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_profile_in_vault_detailed(
     vault: &Vault,
     asc: &AscClient,
     platform: Platform,
     channel: Channel,
     bundle_id: &str,
     app_name: &str,
+    capabilities: Option<&CapabilitiesConfig>,
+    needs_direct_profile: bool,
     allow_create_dev_id: bool,
 ) -> Result<VaultProfile> {
-    let Some(profile_type) = policy::profile_type(platform, channel) else {
+    let Some(profile_type) = policy::profile_type_for(platform, channel, needs_direct_profile)
+    else {
         bail!("platform `{platform}` with channel `{channel}` does not use a provisioning profile");
     };
 
@@ -157,8 +264,13 @@ pub fn ensure_profile_in_vault(
     let app_role = policy::application_role(channel);
     let synced_cert = cert::ensure_cert_in_vault(vault, asc, app_role, allow_create_dev_id)?;
 
-    // 2. Ensure Bundle ID is registered in ASC.
+    // 2. Ensure Bundle ID is registered in ASC and required capabilities are enabled.
     let bundle = ensure_bundle_id(asc, bundle_id, app_name, platform)?;
+    let caps_changed = if let Some(caps) = capabilities {
+        ensure_bundle_id_capabilities(asc, &bundle, caps)?
+    } else {
+        false
+    };
 
     // 3. Collect enabled devices when required (development / adhoc).
     let device_ids: Vec<String> = if policy::profile_needs_devices(channel) {
@@ -187,19 +299,23 @@ pub fn ensure_profile_in_vault(
     let desired_devices: HashSet<&str> = device_ids.iter().map(|s| s.as_str()).collect();
 
     // 4. Check if there is already an ACTIVE ASC profile matching bundle, type, cert, and devices.
-    let matching_remote = asc_profiles.iter().find(|p| {
-        p.profile_type == profile_type.as_api_str()
-            && p.profile_state.eq_ignore_ascii_case("ACTIVE")
-            && p.bundle_id_resource_id.as_deref() == Some(bundle.id.as_str())
-            && p.certificate_ids.iter().any(|c| c == &synced_cert.asc_id)
-            && (desired_devices.is_empty() || {
-                let have: HashSet<&str> = p.device_ids.iter().map(|d| d.as_str()).collect();
-                desired_devices.is_subset(&have)
-            })
-    });
+    //    If capabilities were just modified, regenerate the profile so it embeds the new entitlements.
+    let matching_remote = if caps_changed {
+        None
+    } else {
+        asc_profiles.iter().find(|p| {
+            p.profile_type == profile_type.as_api_str()
+                && p.profile_state.eq_ignore_ascii_case("ACTIVE")
+                && p.bundle_id_resource_id.as_deref() == Some(bundle.id.as_str())
+                && p.certificate_ids.iter().any(|c| c == &synced_cert.asc_id)
+                && (desired_devices.is_empty() || {
+                    let have: HashSet<&str> = p.device_ids.iter().map(|d| d.as_str()).collect();
+                    desired_devices.is_subset(&have)
+                })
+        })
+    };
 
     if let Some(remote) = matching_remote {
-        // Check if Vault already stores this exact profile.
         if let Some(existing) = vault.list_profiles()?.into_iter().find(|vp| {
             vp.meta.platform == platform.as_str()
                 && vp.meta.channel == channel.as_str()
@@ -208,7 +324,6 @@ pub fn ensure_profile_in_vault(
         }) {
             return Ok(existing);
         }
-        // Remote is valid, save it into Vault.
         return save_remote_profile_to_vault(
             vault,
             platform,
@@ -265,6 +380,44 @@ fn ensure_bundle_id(
     let clean_name = sanitize_bundle_id_name(app_name, identifier);
     println!("asc       registering Bundle ID {identifier} ({clean_name})...");
     asc.create_bundle_id(identifier, &clean_name, platform.bundle_id_platform())
+}
+
+fn ensure_bundle_id_capabilities(
+    asc: &AscClient,
+    bundle: &AscBundleId,
+    caps: &CapabilitiesConfig,
+) -> Result<bool> {
+    let wanted = caps.asc_capability_types();
+    if wanted.is_empty() {
+        return Ok(false);
+    }
+    let existing = asc.list_bundle_id_capabilities(&bundle.id)?;
+    let existing_types: HashSet<&str> = existing
+        .iter()
+        .map(|c| c.capability_type.as_str())
+        .collect();
+
+    let mut changed = false;
+    for cap_type in &wanted {
+        if existing_types.contains(cap_type.as_str()) {
+            continue;
+        }
+        println!(
+            "asc       enabling capability {cap_type} on {}...",
+            bundle.identifier
+        );
+        asc.enable_bundle_id_capability(&bundle.id, cap_type)?;
+        changed = true;
+    }
+
+    if changed && !caps.app_groups.is_empty() {
+        println!(
+            "note      ensure App Group(s) [{}] are assigned to {} in Apple Developer Portal (ASC API does not link App Group containers automatically)",
+            caps.app_groups.join(", "),
+            bundle.identifier
+        );
+    }
+    Ok(changed)
 }
 
 fn save_remote_profile_to_vault(
@@ -333,7 +486,6 @@ fn sanitize_bundle_id_name(app_name: &str, bundle_id: &str) -> String {
     }
 }
 
-/// Helper for callers that need the profile file bytes path and UUID.
 pub fn find_vault_profile(
     vault: &Vault,
     platform: Platform,
@@ -348,7 +500,6 @@ pub fn find_vault_profile(
     }))
 }
 
-/// Extract `UUID` or verify readability of a profile file on disk if needed.
 #[allow(dead_code)]
 pub fn read_profile_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("failed to read profile {}", path.display()))

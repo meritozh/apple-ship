@@ -9,6 +9,7 @@ mod detect;
 mod device;
 mod github;
 mod macos;
+mod manifest;
 mod policy;
 mod stamp;
 mod vault;
