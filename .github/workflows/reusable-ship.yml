@@ -57,19 +57,32 @@ jobs:
       - id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "macos-ship-${{ inputs.kind }}-${{ inputs.dir }}"
+          shared-key: "macos-ship-${{ inputs.kind }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}"
+
+      - id: nsh-cache
+        if: inputs.kind == 'nsh'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}.nsh/rust/target
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}.nsh/rust-describe/target
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}ext/*/target
+          key: nsh-build-${{ runner.os }}-${{ runner.arch }}-macos${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-${{ hashFiles('**/Cargo.lock', '**/nsh.json', '**/nsh.lock') }}
+          restore-keys: |
+            nsh-build-${{ runner.os }}-${{ runner.arch }}-macos${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-
+            nsh-build-${{ runner.os }}-${{ runner.arch }}-macos${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
 
       - name: Metal toolchain
         if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'gpui'
         run: xcodebuild -downloadComponent MetalToolchain
 
       - name: Install apple-ship
-        if: steps.rust-cache.outputs.cache-hit != 'true'
+        if: steps.rust-cache.outputs.cache-hit != 'true' || (inputs.kind == 'nsh' && steps.nsh-cache.outputs.cache-hit != 'true')
         run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
 
       - name: Resolve NSH version
         id: nsh-ver
-        if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'nsh'
+        if: inputs.kind == 'nsh' && (steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true')
         env:
           INPUT_NSH_VERSION: ${{ inputs.nsh-version }}
           APPLE_SHIP_DIR: ${{ inputs.dir }}
@@ -84,13 +97,13 @@ jobs:
           echo "version=$NSH_VER" >> "$GITHUB_OUTPUT"
 
       - name: Setup NSH
-        if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'nsh'
+        if: inputs.kind == 'nsh' && (steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true')
         uses: native-shell/setup-nsh@v1
         with:
           version: ${{ steps.nsh-ver.outputs.version }}
 
       - name: Warm Rust build cache
-        if: steps.rust-cache.outputs.cache-hit != 'true'
+        if: steps.rust-cache.outputs.cache-hit != 'true' || (inputs.kind == 'nsh' && steps.nsh-cache.outputs.cache-hit != 'true')
         env:
           APPLE_SHIP_DIR: ${{ inputs.dir }}
         run: apple-ship warm-cache --kind "${{ inputs.kind }}"
@@ -113,8 +126,34 @@ jobs:
       - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "${{ inputs.platform }}-ship-${{ inputs.kind }}-${{ inputs.dir }}"
+          shared-key: "${{ inputs.platform }}-ship-${{ inputs.kind }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}"
           save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Restore NSH build cache (tag)
+        if: inputs.kind == 'nsh' && startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}.nsh/rust/target
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}.nsh/rust-describe/target
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}ext/*/target
+          key: nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-${{ hashFiles('**/Cargo.lock', '**/nsh.json', '**/nsh.lock') }}
+          restore-keys: |
+            nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-
+            nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
+
+      - name: Cache NSH build (branch)
+        if: inputs.kind == 'nsh' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}.nsh/rust/target
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}.nsh/rust-describe/target
+            ${{ inputs.dir != '' && format('{0}/', inputs.dir) || '' }}ext/*/target
+          key: nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-${{ hashFiles('**/Cargo.lock', '**/nsh.json', '**/nsh.lock') }}
+          restore-keys: |
+            nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-
+            nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
 
       - name: Metal toolchain
         if: inputs.kind == 'gpui'
