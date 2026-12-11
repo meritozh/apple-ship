@@ -3,8 +3,11 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 
+use base64::Engine;
+
 use crate::account::{self, AccountEntry};
 use crate::asc::{self, AscClient};
+use crate::cert;
 use crate::vault::Vault;
 
 pub struct AddOptions {
@@ -39,28 +42,44 @@ pub fn add(opts: AddOptions) -> Result<()> {
         let key_path = opts.key.ok_or_else(|| {
             anyhow::anyhow!("vault is empty and needs initialization. Pass --key <AuthKey.p8>.")
         })?;
-        let team = opts.team.ok_or_else(|| {
-            anyhow::anyhow!("vault is empty and needs initialization. Pass --team <TEAM_ID>.")
-        })?;
-        validate_team_id(&team)?;
         let key_id = match opts.key_id {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => asc::key_id_from_filename(&key_path)?,
         };
-        if team.trim().eq_ignore_ascii_case(&key_id) {
-            bail!(
-                "--team ({team}) matches your API Key ID ({key_id}). Pass your 10-character Apple Developer Membership Team ID instead."
-            );
-        }
         let p8_pem = fs::read_to_string(&key_path)
             .with_context(|| format!("failed to read ASC API key {}", key_path.display()))?;
 
         // Validate key format before touching the vault.
         let client = AscClient::new(&issuer, &key_id, &p8_pem)?;
-        if !opts.no_verify {
+        let detected_team = if !opts.no_verify {
             println!("asc       verifying App Store Connect API credentials...");
             client.verify_credentials()?;
             println!("asc       verified ({key_id})");
+            detect_team_id(&client)
+        } else {
+            None
+        };
+
+        let team = match (opts.team, detected_team) {
+            (Some(given), Some(detected)) if !given.trim().eq_ignore_ascii_case(&detected) => {
+                bail!(
+                    "--team ({given}) does not match the Team ID detected from your App Store Connect account ({detected})."
+                );
+            }
+            (Some(given), _) => given,
+            (None, Some(detected)) => {
+                println!("asc       auto-detected Team ID: {detected}");
+                detected
+            }
+            (None, None) => bail!(
+                "could not auto-detect Team ID from App Store Connect; pass --team <TEAM_ID>."
+            ),
+        };
+        validate_team_id(&team)?;
+        if team.trim().eq_ignore_ascii_case(&key_id) {
+            bail!(
+                "--team ({team}) matches your API Key ID ({key_id}). Pass your 10-character Apple Developer Membership Team ID instead."
+            );
         }
 
         let manifest = vault.init_manifest(&team, &issuer, &key_id, &p8_pem)?;
@@ -151,6 +170,34 @@ pub fn remove(name: &str) -> Result<()> {
     }
     println!("ok        removed local account `{name}` (remote vault untouched)");
     Ok(())
+}
+
+fn detect_team_id(client: &AscClient) -> Option<String> {
+    if let Ok(certs) = client.list_certificates() {
+        for c in certs {
+            let Some(b64) = c.certificate_content_b64.as_deref() else {
+                continue;
+            };
+            let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+                continue;
+            };
+            if let Ok(detailed) = cert::inspect_der_cert(&der) {
+                if !detailed.info.team_id.is_empty() {
+                    return Some(detailed.info.team_id);
+                }
+            }
+        }
+    }
+    if let Ok(bundles) = client.list_bundle_ids(None) {
+        for b in bundles {
+            if let Some(seed) = b.seed_id {
+                if validate_team_id(&seed).is_ok() {
+                    return Some(seed);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn validate_team_id(team: &str) -> Result<()> {

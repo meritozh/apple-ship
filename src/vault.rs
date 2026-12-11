@@ -157,6 +157,30 @@ impl Vault {
         Ok(manifest)
     }
 
+    pub fn update_team_id(&self, new_team_id: &str) -> Result<bool> {
+        let mut manifest = self.read_manifest()?;
+        let new_team_id = new_team_id.trim();
+        if new_team_id.is_empty() || manifest.team_id == new_team_id {
+            return Ok(false);
+        }
+        manifest.team_id = new_team_id.to_string();
+        let toml_text = toml::to_string_pretty(&manifest)?;
+        fs::write(self.dir.join(VAULT_MANIFEST_FILE), toml_text)?;
+        Ok(true)
+    }
+
+    pub fn remove_cert_by_asc_id(&self, asc_id: &str) -> Result<bool> {
+        let mut removed = false;
+        for vc in self.list_certs()? {
+            if vc.meta.asc_id.as_deref() == Some(asc_id) {
+                let _ = fs::remove_file(&vc.p12_path);
+                let _ = fs::remove_file(vc.p12_path.with_extension("json"));
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn read_api_key_p8(&self) -> Result<String> {
         let manifest = self.read_manifest()?;
         let path = self.dir.join(&manifest.api_key_path);

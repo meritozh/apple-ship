@@ -188,6 +188,18 @@ pub fn import(account_name: Option<&str>, path: PathBuf, password_stdin: bool) -
     Ok(())
 }
 
+pub fn revoke(account_name: Option<&str>, id: &str) -> Result<()> {
+    let (_acc_name, vault) = account::open_vault(account_name)?;
+    let asc = vault.asc_client()?;
+    asc.revoke_certificate(id)?;
+    println!("revoked   ASC certificate {id}");
+    if vault.remove_cert_by_asc_id(id)? {
+        vault.commit_and_push(&format!("Remove revoked certificate {id}"))?;
+        println!("vault     removed matching certificate {id} from vault");
+    }
+    Ok(())
+}
+
 pub fn sync(opts: SyncOptions) -> Result<()> {
     let (_acc_name, vault) = account::open_vault(opts.account.as_deref())?;
     let asc = vault.asc_client()?;
@@ -290,6 +302,13 @@ pub fn ensure_cert_in_vault(
         .context("failed to decode ASC certificateContent base64")?;
 
     let detailed = cert::inspect_der_cert(&cert_der)?;
+    if !detailed.info.team_id.is_empty() && detailed.info.team_id != manifest.team_id {
+        println!(
+            "vault     updating team_id in vault.toml ({} -> {}) from Apple certificate",
+            manifest.team_id, detailed.info.team_id
+        );
+        vault.update_team_id(&detailed.info.team_id)?;
+    }
     let password = cert::generate_random_password()?;
     let p12_bytes = cert::build_p12(&key_pem, &cert_der, &password)?;
 

@@ -280,7 +280,6 @@ impl AscClient {
         parse_certificate(data)
     }
 
-    #[allow(dead_code)]
     pub fn revoke_certificate(&self, id: &str) -> Result<()> {
         self.delete(&format!("/v1/certificates/{id}"))
     }

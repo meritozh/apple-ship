@@ -51,6 +51,7 @@ pub fn run() -> Result<()> {
                 create,
                 install,
             }),
+            CertCommands::Revoke { id } => cert::revoke(global_account.as_deref(), &id),
         },
         Commands::Device { command } => match command {
             DeviceCommands::List => device::list(global_account.as_deref()),
@@ -368,6 +369,11 @@ enum CertCommands {
         /// Also install synced certificates into the local macOS login keychain (opt-in)
         #[arg(long)]
         install: bool,
+    },
+    /// Revoke a certificate in App Store Connect by its ASC ID (also removes it from the vault)
+    Revoke {
+        /// App Store Connect certificate ID (from `apple-ship cert list`)
+        id: String,
     },
 }
 
