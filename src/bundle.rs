@@ -136,6 +136,58 @@ pub fn warm_cache(
     }
 }
 
+/// `nsh package --target macos` accepts only one `--profile` (the main app's).
+/// For any additional extension profiles, pre-embed each matching `.provisionprofile`
+/// into `<appex>/Contents/embedded.provisionprofile` based on `nsh.json` `macos.extensions`
+/// so `nsh package` copies and signs the `.appex` with its exact entitlements intact.
+fn pre_embed_macos_nsh_extension_profiles(root: &Path, profiles: &[VaultProfile]) -> Result<()> {
+    if profiles.len() <= 1 {
+        return Ok(());
+    }
+    let nsh_json_path = root.join("nsh.json");
+    let Ok(text) = fs::read_to_string(&nsh_json_path) else {
+        return Ok(());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(());
+    };
+    let Some(exts) = val
+        .get("macos")
+        .and_then(|m| m.get("extensions"))
+        .and_then(|e| e.as_array())
+    else {
+        return Ok(());
+    };
+    for ext in exts {
+        let Some(rel_path) = ext.get("path").and_then(|p| p.as_str()) else {
+            continue;
+        };
+        let appex_dir = root.join(rel_path);
+        let plist_path = appex_dir.join("Contents/Info.plist");
+        let Ok(plist_val) = plist::Value::from_file(&plist_path) else {
+            continue;
+        };
+        let Some(bid) = plist_val
+            .as_dictionary()
+            .and_then(|d| d.get("CFBundleIdentifier"))
+            .and_then(|v| v.as_string())
+        else {
+            continue;
+        };
+        if let Some(prof) = profiles.iter().find(|p| p.meta.bundle_id == bid) {
+            let dest = appex_dir.join("Contents/embedded.provisionprofile");
+            fs::copy(&prof.profile_path, &dest).with_context(|| {
+                format!(
+                    "embed extension profile {} into {}",
+                    prof.profile_path.display(),
+                    dest.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn build_nsh_macos(
     root: &Path,
     nsh_out: &Path,
@@ -146,6 +198,7 @@ fn build_nsh_macos(
         fs::remove_dir_all(nsh_out)?;
     }
     fs::create_dir_all(nsh_out)?;
+    pre_embed_macos_nsh_extension_profiles(root, profiles)?;
 
     let mut cmd = build_cmd("nsh");
     cmd.args(["package", "--target", "macos", "--out"])
@@ -153,8 +206,8 @@ fn build_nsh_macos(
     if let Some(id) = sign_identity {
         cmd.arg("--sign").arg(id);
     }
-    for prof in profiles {
-        cmd.arg("--profile").arg(&prof.profile_path);
+    if let Some(primary) = profiles.first() {
+        cmd.arg("--profile").arg(&primary.profile_path);
     }
     let status = cmd
         .current_dir(root)
@@ -544,15 +597,15 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
 
     match config.kind {
         Kind::Nsh => {
+            pre_embed_macos_nsh_extension_profiles(root, &ctx.profiles)?;
             let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "macos", "--format", "pkg", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
-                .arg(&ctx.app_identity);
-            for prof in &ctx.profiles {
-                cmd.arg("--profile").arg(&prof.profile_path);
-            }
-            cmd.arg("--installer-sign")
+                .arg(&ctx.app_identity)
+                .arg("--profile")
+                .arg(&profile.profile_path)
+                .arg("--installer-sign")
                 .arg(installer_identity)
                 .arg("--id")
                 .arg(&config.bundle_id)
@@ -928,13 +981,14 @@ fn build_macos_development(
             Ok(app)
         }
         Kind::Nsh => {
+            pre_embed_macos_nsh_extension_profiles(root, &ctx.profiles)?;
             let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "macos", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
                 .arg(&ctx.app_identity);
-            for prof in &ctx.profiles {
-                cmd.arg("--profile").arg(&prof.profile_path);
+            if let Some(primary) = ctx.primary_profile() {
+                cmd.arg("--profile").arg(&primary.profile_path);
             }
             let status = cmd
                 .current_dir(root)
