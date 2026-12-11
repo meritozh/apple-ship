@@ -129,7 +129,26 @@ pub fn ship_with_vault(
     let mut installer_identity = None;
 
     for (role, vc) in &loaded_certs {
-        keychain.import_p12_file(&vc.p12_path, &vc.meta.password)?;
+        if let Some(single_bytes) =
+            crate::cert::extract_single_identity_p12(&vc.p12_path, &vc.meta.password, &vc.meta.serial)?
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = std::env::var("RUNNER_TEMP")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let single_path = tmp.join(format!(
+                "apple-ship-single-{}-{}.p12",
+                std::process::id(),
+                vc.meta.serial
+            ));
+            std::fs::write(&single_path, single_bytes)?;
+            let _ = std::fs::set_permissions(&single_path, std::fs::Permissions::from_mode(0o600));
+            let res = keychain.import_p12_file(&single_path, &vc.meta.password);
+            let _ = std::fs::remove_file(&single_path);
+            res?;
+        } else {
+            keychain.import_p12_file(&vc.p12_path, &vc.meta.password)?;
+        }
         let prefix = match role {
             CertRole::DeveloperIdApplication => "Developer ID Application:",
             CertRole::AppleDistribution => "Apple Distribution:",
@@ -140,7 +159,12 @@ pub fn ship_with_vault(
         };
         let resolved = keychain
             .find_identity(prefix, &manifest.team_id)
-            .unwrap_or_else(|_| vc.meta.common_name.clone());
+            .with_context(|| {
+                format!(
+                    "imported `{}` (serial={}) into temporary keychain, but macOS could not resolve a valid `{prefix}` signing identity for team {}",
+                    vc.meta.common_name, vc.meta.serial, manifest.team_id
+                )
+            })?;
         if *role == policy::application_role(channel) {
             app_identity = Some(resolved);
         } else if *role == CertRole::MacInstallerDistribution {

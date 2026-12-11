@@ -390,13 +390,85 @@ pub fn generate_csr_and_key(common_name: &str) -> Result<(String, String)> {
 
 pub fn build_p12(key_pem: &str, cert_der: &[u8], password: &str) -> Result<Vec<u8>> {
     let cert_pem = der_to_pem(cert_der)?;
-    let dir = std::env::temp_dir().join(format!("apple-ship-p12-{}", std::process::id()));
+    build_p12_from_pem(key_pem, &cert_pem, password)
+}
+
+/// If `path` is a multi-certificate PKCS#12 archive (for example, exported from
+/// Keychain Access with multiple certificates sharing one keypair / `localKeyID`),
+/// macOS `security import` can silently drop earlier certificates that share the
+/// same `localKeyID`. Extract only the certificate matching `target_serial` and
+/// its matching private key into a clean single-identity `.p12`.
+///
+/// Returns `Ok(None)` when `path` already contains at most one certificate.
+pub fn extract_single_identity_p12(
+    path: &Path,
+    password: &str,
+    target_serial: &str,
+) -> Result<Option<Vec<u8>>> {
+    let certs_pem = openssl_pkcs12_all_certs(path, password)?;
+    let certs = split_pem_certs(&certs_pem);
+    if certs.len() <= 1 {
+        return Ok(None);
+    }
+
+    let want = normalize_serial(target_serial);
+    let mut matched_cert: Option<String> = None;
+    for cert_pem in &certs {
+        if let Ok(detailed) = inspect_pem_cert(cert_pem) {
+            if normalize_serial(&detailed.serial) == want {
+                matched_cert = Some(cert_pem.clone());
+                break;
+            }
+        }
+    }
+    let cert_pem = matched_cert.with_context(|| {
+        format!(
+            "certificate serial {want} not found inside multi-cert {}",
+            path.display()
+        )
+    })?;
+
+    let target_pubkey = openssl_cert_pubkey(&cert_pem)?;
+    let keys_pem = openssl_pkcs12_keys(path, password)?;
+    let keys = split_pem_private_keys(&keys_pem);
+    let mut matched_key: Option<String> = None;
+    for key_pem in keys {
+        if let Ok(pub_key) = openssl_pkey_pubkey(&key_pem) {
+            if pub_key == target_pubkey {
+                matched_key = Some(key_pem);
+                break;
+            }
+        }
+    }
+    let key_pem = matched_key.with_context(|| {
+        format!(
+            "matching private key for serial {want} not found in {}",
+            path.display()
+        )
+    })?;
+
+    let repacked = build_p12_from_pem(&key_pem, &cert_pem, password)?;
+    Ok(Some(repacked))
+}
+
+fn build_p12_from_pem(key_pem: &str, cert_pem: &str, password: &str) -> Result<Vec<u8>> {
+    use std::os::unix::fs::PermissionsExt;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "apple-ship-p12-{}-{nonce}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir)?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     let key_path = dir.join("private.key");
     let cert_path = dir.join("cert.pem");
     let p12_path = dir.join("out.p12");
     fs::write(&key_path, key_pem)?;
-    fs::write(&cert_path, &cert_pem)?;
+    let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    fs::write(&cert_path, cert_pem)?;
 
     let mut args = vec![
         "pkcs12".to_string(),
@@ -429,6 +501,134 @@ pub fn build_p12(key_pem: &str, cert_der: &[u8], password: &str) -> Result<Vec<u
     };
     let _ = fs::remove_dir_all(&dir);
     result
+}
+
+fn openssl_pkcs12_all_certs(path: &Path, password: &str) -> Result<String> {
+    let mut args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        path.to_string_lossy().into_owned(),
+        "-nokeys".to_string(),
+        "-passin".to_string(),
+        "env:APPLE_SHIP_P12_PASS".to_string(),
+    ];
+    if openssl_pkcs12_needs_legacy(&openssl_version_line()?) {
+        args.push("-legacy".to_string());
+    }
+    let output = Command::new("openssl")
+        .args(&args)
+        .env("APPLE_SHIP_P12_PASS", password)
+        .output()
+        .context("failed to run openssl pkcs12 -nokeys")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("openssl pkcs12 could not read {}: {stderr}", path.display());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn openssl_pkcs12_keys(path: &Path, password: &str) -> Result<String> {
+    let mut args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        path.to_string_lossy().into_owned(),
+        "-nocerts".to_string(),
+        "-nodes".to_string(),
+        "-passin".to_string(),
+        "env:APPLE_SHIP_P12_PASS".to_string(),
+    ];
+    if openssl_pkcs12_needs_legacy(&openssl_version_line()?) {
+        args.push("-legacy".to_string());
+    }
+    let output = Command::new("openssl")
+        .args(&args)
+        .env("APPLE_SHIP_P12_PASS", password)
+        .output()
+        .context("failed to run openssl pkcs12 -nocerts")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "openssl pkcs12 could not read private keys from {}: {stderr}",
+            path.display()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn split_pem_private_keys(pem: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut current = String::new();
+    let mut in_key = false;
+    for line in pem.lines() {
+        if line.contains("BEGIN ") && line.contains("PRIVATE KEY") {
+            in_key = true;
+            current.clear();
+            current.push_str(line);
+            current.push('\n');
+            continue;
+        }
+        if in_key {
+            current.push_str(line);
+            current.push('\n');
+            if line.contains("END ") && line.contains("PRIVATE KEY") {
+                keys.push(std::mem::take(&mut current));
+                in_key = false;
+            }
+        }
+    }
+    keys
+}
+
+fn openssl_cert_pubkey(cert_pem: &str) -> Result<Vec<u8>> {
+    let mut child = Command::new("openssl")
+        .args(["x509", "-noout", "-pubkey"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to spawn openssl x509 -pubkey")?;
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .context("openssl stdin")?
+            .write_all(cert_pem.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "openssl x509 -pubkey failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn openssl_pkey_pubkey(key_pem: &str) -> Result<Vec<u8>> {
+    let mut child = Command::new("openssl")
+        .args(["pkey", "-pubout"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to spawn openssl pkey -pubout")?;
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .context("openssl stdin")?
+            .write_all(key_pem.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "openssl pkey -pubout failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
 }
 
 pub fn generate_random_password() -> Result<String> {
@@ -882,5 +1082,93 @@ mod tests {
         assert_eq!(detailed[0].info.role, CertRole::AppleDistribution);
         assert_eq!(detailed[0].info.team_id, "N59353RP3W");
         assert!(!detailed[0].serial.is_empty());
+    }
+
+    #[test]
+    fn extract_single_identity_p12_splits_multi_cert_shared_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("shared.key");
+        let cert_a = dir.path().join("devid.pem");
+        let cert_b = dir.path().join("dist.pem");
+        let combined_certs = dir.path().join("both.pem");
+        let multi_p12 = dir.path().join("multi.p12");
+
+        let status = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-set_serial",
+                "0x11223344",
+                "-subj",
+                "/CN=Developer ID Application: Test (TEAM123456)/OU=TEAM123456",
+                "-keyout",
+                &key_path.to_string_lossy(),
+                "-out",
+                &cert_a.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let status = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-key",
+                &key_path.to_string_lossy(),
+                "-days",
+                "1",
+                "-set_serial",
+                "0x55667788",
+                "-subj",
+                "/CN=Apple Distribution: Test (TEAM123456)/OU=TEAM123456",
+                "-out",
+                &cert_b.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let _ = &combined_certs;
+        let mut args = vec![
+            "pkcs12".to_string(),
+            "-export".to_string(),
+            "-inkey".to_string(),
+            key_path.to_string_lossy().into_owned(),
+            "-in".to_string(),
+            cert_a.to_string_lossy().into_owned(),
+            "-certfile".to_string(),
+            cert_b.to_string_lossy().into_owned(),
+            "-out".to_string(),
+            multi_p12.to_string_lossy().into_owned(),
+            "-passout".to_string(),
+            "pass:secret123".to_string(),
+        ];
+        if openssl_pkcs12_needs_legacy(&openssl_version_line().unwrap()) {
+            args.push("-legacy".to_string());
+        }
+        assert!(Command::new("openssl").args(&args).status().unwrap().success());
+
+        let repacked = extract_single_identity_p12(&multi_p12, "secret123", "11223344")
+            .unwrap()
+            .expect("multi-cert p12 should be repacked");
+        let single_path = dir.path().join("single.p12");
+        fs::write(&single_path, repacked).unwrap();
+
+        let detailed = inspect_p12_detailed(&single_path, "secret123").unwrap();
+        assert_eq!(detailed.len(), 1);
+        assert_eq!(detailed[0].serial, "11223344");
+        assert_eq!(detailed[0].info.role, CertRole::DeveloperIdApplication);
+
+        assert!(
+            extract_single_identity_p12(&single_path, "secret123", "11223344")
+                .unwrap()
+                .is_none()
+        );
     }
 }

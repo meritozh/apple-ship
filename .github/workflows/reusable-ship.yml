@@ -154,18 +154,6 @@ jobs:
         env:
           APPLE_VAULT_REPO: ${{ secrets.APPLE_VAULT_REPO }}
           APPLE_VAULT_KEY: ${{ secrets.APPLE_VAULT_KEY }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_CERTIFICATE_APP_STORE: ${{ secrets.APPLE_CERTIFICATE_APP_STORE }}
-          APPLE_CERTIFICATE_APP_STORE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_APP_STORE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           NSH_UPDATER_KEY: ${{ secrets.NSH_UPDATER_KEY }}
         run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}"
 
