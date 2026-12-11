@@ -330,7 +330,7 @@ impl AscClient {
         &self,
         bundle_id_resource_id: &str,
     ) -> Result<Vec<AscBundleIdCapability>> {
-        let path = format!("/v1/bundleIds/{bundle_id_resource_id}/bundleIdCapabilities?limit=200");
+        let path = format!("/v1/bundleIds/{bundle_id_resource_id}/bundleIdCapabilities");
         let items = self.get_paginated_data(&path)?;
         items.into_iter().map(parse_bundle_id_capability).collect()
     }
