@@ -2,10 +2,18 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::policy::Kind;
+use crate::policy::{Kind, Platform};
 
 pub const WORKFLOW_FILE: &str = ".github/workflows/macos-ship.yml";
+pub const IOS_WORKFLOW_FILE: &str = ".github/workflows/ios-ship.yml";
 pub const RELEASE_ENV: &str = "release";
+
+pub fn workflow_file(platform: Platform) -> &'static str {
+    match platform {
+        Platform::MacOs => WORKFLOW_FILE,
+        Platform::Ios => IOS_WORKFLOW_FILE,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {

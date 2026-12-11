@@ -6,15 +6,95 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 use crate::config::{Config, NativeConfig};
-use crate::macos::{self, codesign_path, create_dmg, find_identity, notarize, staple};
-use crate::policy::{Channel, Kind};
+use crate::macos::{
+    self, codesign_path_with_keychain, create_dmg, find_identity, notarize, staple, TempKeychain,
+};
+use crate::policy::{Channel, Kind, Platform};
 use crate::stamp;
+use crate::vault::VaultProfile;
 
+#[derive(Clone, Debug)]
+pub struct AscKeyCreds {
+    pub key_id: String,
+    pub issuer_id: String,
+    pub p8_pem: String,
+}
+
+pub struct SigningContext<'a> {
+    pub keychain: &'a TempKeychain,
+    pub team_id: &'a str,
+    pub app_identity: String,
+    pub installer_identity: Option<String>,
+    pub profile: Option<VaultProfile>,
+    pub asc_key: Option<AscKeyCreds>,
+}
+
+/// Legacy Developer ID entry point (used when CI runs with legacy APPLE_CERTIFICATE secrets).
 pub fn ship_developer_id(root: &Path, config: &Config) -> Result<PathBuf> {
     match config.kind {
-        Kind::Gpui => ship_gpui(root, config),
-        Kind::Nsh => ship_nsh(root, config),
-        Kind::Native => ship_native(root, config),
+        Kind::Gpui => ship_gpui_developer_id(root, config, None, None, None),
+        Kind::Nsh => ship_nsh_developer_id(root, config, None, None, None),
+        Kind::Native => ship_native_developer_id(root, config, None, None, None),
+    }
+}
+
+/// Unified Vault-backed build, sign, and package pipeline for both local `ship` and `ci`.
+pub fn ship(
+    root: &Path,
+    config: &Config,
+    platform: Platform,
+    channel: Channel,
+    ctx: &SigningContext<'_>,
+) -> Result<PathBuf> {
+    match (platform, channel) {
+        (Platform::MacOs, Channel::DeveloperId) => match config.kind {
+            Kind::Gpui => ship_gpui_developer_id(
+                root,
+                config,
+                Some(ctx.app_identity.as_str()),
+                Some(ctx.keychain.path()),
+                ctx.asc_key.as_ref(),
+            ),
+            Kind::Nsh => ship_nsh_developer_id(
+                root,
+                config,
+                Some(ctx.app_identity.as_str()),
+                Some(ctx.keychain.path()),
+                ctx.asc_key.as_ref(),
+            ),
+            Kind::Native => ship_native_developer_id(
+                root,
+                config,
+                Some(ctx.app_identity.as_str()),
+                Some(ctx.keychain.path()),
+                ctx.asc_key.as_ref(),
+            ),
+        },
+        (Platform::MacOs, Channel::AppStore) => ship_macos_app_store(root, config, ctx),
+        (Platform::Ios, Channel::AppStore | Channel::Adhoc) => {
+            ship_ios_distribution(root, config, channel, ctx)
+        }
+        (Platform::Ios, Channel::Development) => build_ios_development(root, config, ctx),
+        (Platform::MacOs, Channel::Development) => build_macos_development(root, config, ctx),
+        (Platform::Ios, Channel::DeveloperId) => {
+            bail!("iOS does not support the `developer-id` channel; use `app-store`, `adhoc`, or `development`")
+        }
+        (Platform::MacOs, Channel::Adhoc) => {
+            bail!("macOS does not support the `adhoc` channel; use `developer-id` or `app-store`")
+        }
+    }
+}
+
+/// Build and sign an installable bundle for local deployment (`apple-ship deploy`).
+pub fn build_for_deploy(
+    root: &Path,
+    config: &Config,
+    platform: Platform,
+    ctx: &SigningContext<'_>,
+) -> Result<PathBuf> {
+    match platform {
+        Platform::Ios => build_ios_development(root, config, ctx),
+        Platform::MacOs => build_macos_development(root, config, ctx),
     }
 }
 
@@ -27,7 +107,7 @@ pub fn warm_cache(root: &Path, config: &Config) -> Result<()> {
         Kind::Nsh => {
             let out_dir = root.join("target/apple-ship");
             let nsh_out = out_dir.join("nsh-out");
-            build_nsh(root, &nsh_out)?;
+            build_nsh_macos(root, &nsh_out)?;
             if out_dir.exists() {
                 let _ = fs::remove_dir_all(&out_dir);
             }
@@ -37,7 +117,7 @@ pub fn warm_cache(root: &Path, config: &Config) -> Result<()> {
     }
 }
 
-fn build_nsh(root: &Path, nsh_out: &Path) -> Result<()> {
+fn build_nsh_macos(root: &Path, nsh_out: &Path) -> Result<()> {
     if nsh_out.exists() {
         fs::remove_dir_all(nsh_out)?;
     }
@@ -55,24 +135,672 @@ fn build_nsh(root: &Path, nsh_out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ship_nsh(root: &Path, config: &Config) -> Result<PathBuf> {
+fn ship_nsh_developer_id(
+    root: &Path,
+    config: &Config,
+    explicit_identity: Option<&str>,
+    keychain: Option<&Path>,
+    asc_key: Option<&AscKeyCreds>,
+) -> Result<PathBuf> {
     let nsh = config.nsh()?;
     let out_dir = root.join("target/apple-ship");
     let nsh_out = out_dir.join("nsh-out");
-    build_nsh(root, &nsh_out)?;
+    build_nsh_macos(root, &nsh_out)?;
 
-    let app = find_app_recursive(&nsh_out)
-        .or_else(|_| find_app_recursive(&root.join(".nsh/out")))
-        .or_else(|_| find_app_recursive(&root.join("dist")))?;
+    let app = find_ext_recursive(&nsh_out, "app")
+        .or_else(|_| find_ext_recursive(&root.join(".nsh/out"), "app"))
+        .or_else(|_| find_ext_recursive(&root.join("dist"), "app"))?;
 
     let plist_path = app.join("Contents/Info.plist");
     if plist_path.is_file() {
         stamp::write_plist_versions(&plist_path, &config.version, config.build)?;
     }
 
-    let identity = find_identity(Channel::DeveloperId, &config.team_id)?;
+    let identity = match explicit_identity {
+        Some(id) => id.to_string(),
+        None => find_identity(Channel::DeveloperId, &config.team_id)?,
+    };
     let entitlements = entitlements_path(root, &out_dir, nsh.entitlements.as_deref())?;
 
+    sign_macos_app_bundle(&app, &identity, &entitlements, keychain)?;
+
+    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
+    create_dmg(&app, &dmg, &config.product_name)?;
+    codesign_path_with_keychain(&identity, &dmg, None, false, keychain)?;
+    notarize_dmg(&dmg, &config.team_id, asc_key)?;
+    staple(&dmg)?;
+    Ok(dmg)
+}
+
+fn ship_gpui_developer_id(
+    root: &Path,
+    config: &Config,
+    explicit_identity: Option<&str>,
+    keychain: Option<&Path>,
+    asc_key: Option<&AscKeyCreds>,
+) -> Result<PathBuf> {
+    let gpui = config.gpui()?;
+    let bin_path = build_gpui(root, config)?;
+
+    let out_dir = root.join("target/apple-ship");
+    fs::create_dir_all(&out_dir)?;
+    let app = out_dir.join(format!("{}.app", config.product_name));
+    let executable = assemble_gpui_app(root, config, &bin_path, &app)?;
+
+    let identity = match explicit_identity {
+        Some(id) => id.to_string(),
+        None => find_identity(Channel::DeveloperId, &config.team_id)?,
+    };
+    let entitlements = entitlements_path(root, &out_dir, gpui.entitlements.as_deref())?;
+    codesign_path_with_keychain(
+        &identity,
+        &app.join("Contents/MacOS").join(&executable),
+        Some(&entitlements),
+        true,
+        keychain,
+    )?;
+    codesign_path_with_keychain(&identity, &app, Some(&entitlements), true, keychain)?;
+
+    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
+    create_dmg(&app, &dmg, &config.product_name)?;
+    codesign_path_with_keychain(&identity, &dmg, None, false, keychain)?;
+    notarize_dmg(&dmg, &config.team_id, asc_key)?;
+    staple(&dmg)?;
+    Ok(dmg)
+}
+
+fn ship_native_developer_id(
+    root: &Path,
+    config: &Config,
+    explicit_identity: Option<&str>,
+    keychain: Option<&Path>,
+    asc_key: Option<&AscKeyCreds>,
+) -> Result<PathBuf> {
+    let native = config.native()?;
+    ensure_xcode_project(root, native)?;
+
+    let archive = root.join("build/apple-ship.xcarchive");
+    if archive.exists() {
+        fs::remove_dir_all(&archive)?;
+    }
+    let mut archive_cmd = Command::new("xcodebuild");
+    archive_cmd
+        .arg("archive")
+        .arg("-scheme")
+        .arg(&native.scheme)
+        .arg("-configuration")
+        .arg("Release")
+        .arg("-archivePath")
+        .arg(&archive)
+        .arg("-destination")
+        .arg("generic/platform=macOS")
+        .arg(format!("DEVELOPMENT_TEAM={}", config.team_id));
+    if let Some(id) = explicit_identity {
+        archive_cmd
+            .arg("CODE_SIGN_STYLE=Manual")
+            .arg(format!("CODE_SIGN_IDENTITY={id}"));
+    }
+    if let Some(kc) = keychain {
+        archive_cmd.arg(format!("OTHER_CODE_SIGN_FLAGS=--keychain {}", kc.display()));
+    }
+    add_project_args(&mut archive_cmd, root, native);
+    let status = archive_cmd.current_dir(root).status()?;
+    if !status.success() {
+        bail!("xcodebuild archive failed");
+    }
+
+    let export_dir = root.join("build/apple-ship-export");
+    if export_dir.exists() {
+        fs::remove_dir_all(&export_dir)?;
+    }
+    fs::create_dir_all(&export_dir)?;
+    let plist_path = root.join("build/ExportOptions-developer-id.plist");
+    let export_plist = match explicit_identity {
+        Some(id) => format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>developer-id</string>
+    <key>teamID</key>
+    <string>{}</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>{id}</string>
+</dict>
+</plist>
+"#,
+            config.team_id
+        ),
+        None => format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>developer-id</string>
+    <key>teamID</key>
+    <string>{}</string>
+    <key>signingStyle</key>
+    <string>automatic</string>
+</dict>
+</plist>
+"#,
+            config.team_id
+        ),
+    };
+    fs::write(&plist_path, export_plist)?;
+
+    let status = Command::new("xcodebuild")
+        .args([
+            "-exportArchive",
+            "-archivePath",
+            &archive.to_string_lossy(),
+            "-exportPath",
+            &export_dir.to_string_lossy(),
+            "-exportOptionsPlist",
+            &plist_path.to_string_lossy(),
+        ])
+        .current_dir(root)
+        .status()?;
+    if !status.success() {
+        bail!("xcodebuild -exportArchive failed");
+    }
+
+    let app = find_ext_direct(&export_dir, "app")?;
+    let out_dir = root.join("target/apple-ship");
+    fs::create_dir_all(&out_dir)?;
+    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
+    create_dmg(&app, &dmg, &config.product_name)?;
+    let identity = match explicit_identity {
+        Some(id) => id.to_string(),
+        None => find_identity(Channel::DeveloperId, &config.team_id)?,
+    };
+    codesign_path_with_keychain(&identity, &dmg, None, false, keychain)?;
+    notarize_dmg(&dmg, &config.team_id, asc_key)?;
+    staple(&dmg)?;
+    Ok(dmg)
+}
+
+fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) -> Result<PathBuf> {
+    let profile = ctx
+        .profile
+        .as_ref()
+        .context("Mac App Store build requires a MAC_APP_STORE provisioning profile")?;
+    let installer_identity = ctx
+        .installer_identity
+        .as_deref()
+        .context("Mac App Store build requires a Mac Installer Distribution certificate")?;
+    let out_dir = root.join("target/apple-ship/macos-app-store");
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)?;
+    }
+    fs::create_dir_all(&out_dir)?;
+
+    match config.kind {
+        Kind::Nsh => {
+            let mut cmd = Command::new("nsh");
+            cmd.args(["package", "--target", "macos", "--format", "pkg", "--out"])
+                .arg(&out_dir)
+                .arg("--sign")
+                .arg(&ctx.app_identity)
+                .arg("--profile")
+                .arg(&profile.profile_path)
+                .arg("--installer-sign")
+                .arg(installer_identity)
+                .arg("--id")
+                .arg(&config.bundle_id)
+                .arg("--app-version")
+                .arg(&config.version);
+            if config.build > 0 {
+                cmd.arg("--build").arg(config.build.to_string());
+            }
+            let status = cmd
+                .current_dir(root)
+                .status()
+                .context("nsh package --target macos --format pkg")?;
+            if !status.success() {
+                bail!("nsh package --target macos --format pkg failed");
+            }
+            find_ext_recursive(&out_dir, "pkg")
+        }
+        Kind::Gpui => {
+            let bin_path = build_gpui(root, config)?;
+            let app = out_dir.join(format!("{}.app", config.product_name));
+            let _exec = assemble_gpui_app(root, config, &bin_path, &app)?;
+
+            fs::copy(
+                &profile.profile_path,
+                app.join("Contents/embedded.provisionprofile"),
+            )?;
+
+            let entitlements = app_store_entitlements_path(root, &out_dir, config)?;
+            sign_macos_app_bundle(
+                &app,
+                &ctx.app_identity,
+                &entitlements,
+                Some(ctx.keychain.path()),
+            )?;
+
+            let pkg = out_dir.join(format!("{}.pkg", config.product_name));
+            macos::run(
+                "productbuild",
+                &[
+                    "--component",
+                    &app.to_string_lossy(),
+                    "/Applications",
+                    "--sign",
+                    installer_identity,
+                    "--keychain",
+                    &ctx.keychain.path().to_string_lossy(),
+                    &pkg.to_string_lossy(),
+                ],
+            )?;
+            Ok(pkg)
+        }
+        Kind::Native => {
+            let native = config.native()?;
+            ensure_xcode_project(root, native)?;
+            macos::install_profile_to_xcode(
+                &profile.profile_path,
+                &profile.meta.uuid,
+                Platform::MacOs.profile_extension(),
+            )?;
+
+            let archive = root.join("build/apple-ship-mas.xcarchive");
+            if archive.exists() {
+                fs::remove_dir_all(&archive)?;
+            }
+            let mut archive_cmd = Command::new("xcodebuild");
+            archive_cmd
+                .arg("archive")
+                .arg("-scheme")
+                .arg(&native.scheme)
+                .arg("-configuration")
+                .arg("Release")
+                .arg("-archivePath")
+                .arg(&archive)
+                .arg("-destination")
+                .arg("generic/platform=macOS")
+                .arg(format!("DEVELOPMENT_TEAM={}", ctx.team_id))
+                .arg("CODE_SIGN_STYLE=Manual")
+                .arg(format!("CODE_SIGN_IDENTITY={}", ctx.app_identity))
+                .arg(format!(
+                    "PROVISIONING_PROFILE_SPECIFIER={}",
+                    profile.meta.name
+                ))
+                .arg(format!(
+                    "OTHER_CODE_SIGN_FLAGS=--keychain {}",
+                    ctx.keychain.path().display()
+                ));
+            add_project_args(&mut archive_cmd, root, native);
+            let status = archive_cmd.current_dir(root).status()?;
+            if !status.success() {
+                bail!("xcodebuild archive (Mac App Store) failed");
+            }
+
+            let plist_path = root.join("build/ExportOptions-macos-app-store.plist");
+            fs::write(
+                &plist_path,
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>app-store-connect</string>
+    <key>teamID</key>
+    <string>{}</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>{}</string>
+    <key>installerSigningCertificate</key>
+    <string>{installer_identity}</string>
+    <key>provisioningProfiles</key>
+    <dict>
+        <key>{}</key>
+        <string>{}</string>
+    </dict>
+</dict>
+</plist>
+"#,
+                    ctx.team_id, ctx.app_identity, config.bundle_id, profile.meta.uuid
+                ),
+            )?;
+
+            let status = Command::new("xcodebuild")
+                .args([
+                    "-exportArchive",
+                    "-archivePath",
+                    &archive.to_string_lossy(),
+                    "-exportPath",
+                    &out_dir.to_string_lossy(),
+                    "-exportOptionsPlist",
+                    &plist_path.to_string_lossy(),
+                ])
+                .current_dir(root)
+                .status()?;
+            if !status.success() {
+                bail!("xcodebuild -exportArchive (Mac App Store) failed");
+            }
+            find_ext_recursive(&out_dir, "pkg")
+        }
+    }
+}
+
+fn ship_ios_distribution(
+    root: &Path,
+    config: &Config,
+    channel: Channel,
+    ctx: &SigningContext<'_>,
+) -> Result<PathBuf> {
+    let profile = ctx
+        .profile
+        .as_ref()
+        .context("iOS distribution build requires a provisioning profile")?;
+    let out_dir = root.join(format!("target/apple-ship/ios-{}", channel.as_str()));
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)?;
+    }
+    fs::create_dir_all(&out_dir)?;
+
+    match config.kind {
+        Kind::Nsh => {
+            let mut cmd = Command::new("nsh");
+            cmd.args(["package", "--target", "ios", "--out"])
+                .arg(&out_dir)
+                .arg("--sign")
+                .arg(&ctx.app_identity)
+                .arg("--profile")
+                .arg(&profile.profile_path)
+                .arg("--id")
+                .arg(&config.bundle_id)
+                .arg("--app-version")
+                .arg(&config.version);
+            if config.build > 0 {
+                cmd.arg("--build").arg(config.build.to_string());
+            }
+            let status = cmd
+                .current_dir(root)
+                .status()
+                .context("nsh package --target ios")?;
+            if !status.success() {
+                bail!("nsh package --target ios failed");
+            }
+            find_ext_recursive(&out_dir, "ipa")
+        }
+        Kind::Native => {
+            let native = config.native()?;
+            ensure_xcode_project(root, native)?;
+            macos::install_profile_to_xcode(
+                &profile.profile_path,
+                &profile.meta.uuid,
+                Platform::Ios.profile_extension(),
+            )?;
+
+            let archive = root.join(format!(
+                "build/apple-ship-ios-{}.xcarchive",
+                channel.as_str()
+            ));
+            if archive.exists() {
+                fs::remove_dir_all(&archive)?;
+            }
+            let mut archive_cmd = Command::new("xcodebuild");
+            archive_cmd
+                .arg("archive")
+                .arg("-scheme")
+                .arg(&native.scheme)
+                .arg("-configuration")
+                .arg("Release")
+                .arg("-archivePath")
+                .arg(&archive)
+                .arg("-destination")
+                .arg("generic/platform=iOS")
+                .arg(format!("DEVELOPMENT_TEAM={}", ctx.team_id))
+                .arg("CODE_SIGN_STYLE=Manual")
+                .arg(format!("CODE_SIGN_IDENTITY={}", ctx.app_identity))
+                .arg(format!(
+                    "PROVISIONING_PROFILE_SPECIFIER={}",
+                    profile.meta.name
+                ))
+                .arg(format!(
+                    "OTHER_CODE_SIGN_FLAGS=--keychain {}",
+                    ctx.keychain.path().display()
+                ));
+            add_project_args(&mut archive_cmd, root, native);
+            let status = archive_cmd.current_dir(root).status()?;
+            if !status.success() {
+                bail!("xcodebuild archive (iOS) failed");
+            }
+
+            let export_method = match channel {
+                Channel::AppStore => "app-store-connect",
+                Channel::Adhoc => "ad-hoc",
+                _ => "development",
+            };
+            let plist_path = root.join(format!(
+                "build/ExportOptions-ios-{}.plist",
+                channel.as_str()
+            ));
+            fs::write(
+                &plist_path,
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>{export_method}</string>
+    <key>teamID</key>
+    <string>{}</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>{}</string>
+    <key>provisioningProfiles</key>
+    <dict>
+        <key>{}</key>
+        <string>{}</string>
+    </dict>
+</dict>
+</plist>
+"#,
+                    ctx.team_id, ctx.app_identity, config.bundle_id, profile.meta.uuid
+                ),
+            )?;
+
+            let status = Command::new("xcodebuild")
+                .args([
+                    "-exportArchive",
+                    "-archivePath",
+                    &archive.to_string_lossy(),
+                    "-exportPath",
+                    &out_dir.to_string_lossy(),
+                    "-exportOptionsPlist",
+                    &plist_path.to_string_lossy(),
+                ])
+                .current_dir(root)
+                .status()?;
+            if !status.success() {
+                bail!("xcodebuild -exportArchive (iOS) failed");
+            }
+            find_ext_recursive(&out_dir, "ipa")
+        }
+        Kind::Gpui => bail!("GPUI projects do not support iOS targets"),
+    }
+}
+
+fn build_ios_development(
+    root: &Path,
+    config: &Config,
+    ctx: &SigningContext<'_>,
+) -> Result<PathBuf> {
+    let profile = ctx
+        .profile
+        .as_ref()
+        .context("iOS device deployment requires an IOS_APP_DEVELOPMENT provisioning profile")?;
+    let out_dir = root.join("target/apple-ship/ios-dev");
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)?;
+    }
+    fs::create_dir_all(&out_dir)?;
+
+    match config.kind {
+        Kind::Nsh => {
+            let mut cmd = Command::new("nsh");
+            cmd.args(["package", "--target", "ios", "--out"])
+                .arg(&out_dir)
+                .arg("--sign")
+                .arg(&ctx.app_identity)
+                .arg("--profile")
+                .arg(&profile.profile_path)
+                .arg("--id")
+                .arg(&config.bundle_id);
+            let status = cmd
+                .current_dir(root)
+                .status()
+                .context("nsh package --target ios")?;
+            if !status.success() {
+                bail!("nsh package --target ios failed");
+            }
+            find_ext_recursive(&out_dir, "ipa").or_else(|_| find_ext_recursive(&out_dir, "app"))
+        }
+        Kind::Native => {
+            let native = config.native()?;
+            ensure_xcode_project(root, native)?;
+            macos::install_profile_to_xcode(
+                &profile.profile_path,
+                &profile.meta.uuid,
+                Platform::Ios.profile_extension(),
+            )?;
+
+            let derived = out_dir.join("DerivedData");
+            let mut cmd = Command::new("xcodebuild");
+            cmd.arg("build")
+                .arg("-scheme")
+                .arg(&native.scheme)
+                .arg("-configuration")
+                .arg("Debug")
+                .arg("-destination")
+                .arg("generic/platform=iOS")
+                .arg("-derivedDataPath")
+                .arg(&derived)
+                .arg(format!("DEVELOPMENT_TEAM={}", ctx.team_id))
+                .arg("CODE_SIGN_STYLE=Manual")
+                .arg(format!("CODE_SIGN_IDENTITY={}", ctx.app_identity))
+                .arg(format!(
+                    "PROVISIONING_PROFILE_SPECIFIER={}",
+                    profile.meta.name
+                ))
+                .arg(format!(
+                    "OTHER_CODE_SIGN_FLAGS=--keychain {}",
+                    ctx.keychain.path().display()
+                ));
+            add_project_args(&mut cmd, root, native);
+            let status = cmd.current_dir(root).status()?;
+            if !status.success() {
+                bail!("xcodebuild build (iOS Debug) failed");
+            }
+            find_ext_recursive(&derived.join("Build/Products/Debug-iphoneos"), "app")
+        }
+        Kind::Gpui => bail!("GPUI projects do not support iOS deployment"),
+    }
+}
+
+fn build_macos_development(
+    root: &Path,
+    config: &Config,
+    ctx: &SigningContext<'_>,
+) -> Result<PathBuf> {
+    let out_dir = root.join("target/apple-ship/macos-dev");
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)?;
+    }
+    fs::create_dir_all(&out_dir)?;
+
+    match config.kind {
+        Kind::Gpui => {
+            let gpui = config.gpui()?;
+            let bin_path = build_gpui(root, config)?;
+            let app = out_dir.join(format!("{}.app", config.product_name));
+            let _exec = assemble_gpui_app(root, config, &bin_path, &app)?;
+            let entitlements = entitlements_path(root, &out_dir, gpui.entitlements.as_deref())?;
+            sign_macos_app_bundle(
+                &app,
+                &ctx.app_identity,
+                &entitlements,
+                Some(ctx.keychain.path()),
+            )?;
+            Ok(app)
+        }
+        Kind::Nsh => {
+            let status = Command::new("nsh")
+                .args(["package", "--target", "macos", "--out"])
+                .arg(&out_dir)
+                .arg("--sign")
+                .arg(&ctx.app_identity)
+                .current_dir(root)
+                .status()
+                .context("nsh package --target macos")?;
+            if !status.success() {
+                bail!("nsh package --target macos failed");
+            }
+            find_ext_recursive(&out_dir, "app")
+        }
+        Kind::Native => {
+            let native = config.native()?;
+            ensure_xcode_project(root, native)?;
+            let derived = out_dir.join("DerivedData");
+            let mut cmd = Command::new("xcodebuild");
+            cmd.arg("build")
+                .arg("-scheme")
+                .arg(&native.scheme)
+                .arg("-configuration")
+                .arg("Debug")
+                .arg("-destination")
+                .arg("generic/platform=macOS")
+                .arg("-derivedDataPath")
+                .arg(&derived)
+                .arg(format!("DEVELOPMENT_TEAM={}", ctx.team_id))
+                .arg("CODE_SIGN_STYLE=Manual")
+                .arg(format!("CODE_SIGN_IDENTITY={}", ctx.app_identity));
+            if let Some(profile) = &ctx.profile {
+                macos::install_profile_to_xcode(
+                    &profile.profile_path,
+                    &profile.meta.uuid,
+                    Platform::MacOs.profile_extension(),
+                )?;
+                cmd.arg(format!(
+                    "PROVISIONING_PROFILE_SPECIFIER={}",
+                    profile.meta.name
+                ));
+            }
+            add_project_args(&mut cmd, root, native);
+            let status = cmd.current_dir(root).status()?;
+            if !status.success() {
+                bail!("xcodebuild build (macOS Debug) failed");
+            }
+            find_ext_recursive(&derived.join("Build/Products/Debug"), "app")
+        }
+    }
+}
+
+fn notarize_dmg(dmg: &Path, team_id: &str, asc_key: Option<&AscKeyCreds>) -> Result<()> {
+    if let Some(creds) = asc_key {
+        return macos::notarize_with_asc_key(dmg, &creds.key_id, &creds.issuer_id, &creds.p8_pem);
+    }
+    notarize(dmg, team_id)
+}
+
+fn sign_macos_app_bundle(
+    app: &Path,
+    identity: &str,
+    entitlements: &Path,
+    keychain: Option<&Path>,
+) -> Result<()> {
     let frameworks_dir = app.join("Contents/Frameworks");
     if frameworks_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&frameworks_dir) {
@@ -80,48 +808,58 @@ fn ship_nsh(root: &Path, config: &Config) -> Result<PathBuf> {
                 let path = entry.path();
                 let ext = path.extension().and_then(|e| e.to_str());
                 if matches!(ext, Some("framework" | "dylib" | "so")) {
-                    codesign_path(&identity, &path, None, true)?;
+                    codesign_path_with_keychain(identity, &path, None, true, keychain)?;
                 }
             }
         }
     }
-
+    let plist_path = app.join("Contents/Info.plist");
     if let Ok(executable) = executable_name(&plist_path) {
         let bin_path = app.join("Contents/MacOS").join(&executable);
         if bin_path.is_file() {
-            codesign_path(&identity, &bin_path, Some(&entitlements), true)?;
+            codesign_path_with_keychain(identity, &bin_path, Some(entitlements), true, keychain)?;
         }
     }
-    codesign_path(&identity, &app, Some(&entitlements), true)?;
-
-    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
-    create_dmg(&app, &dmg, &config.product_name)?;
-    codesign_path(&identity, &dmg, None, false)?;
-    notarize(&dmg, &config.team_id)?;
-    staple(&dmg)?;
-    Ok(dmg)
+    codesign_path_with_keychain(identity, app, Some(entitlements), true, keychain)?;
+    Ok(())
 }
 
-fn find_app_recursive(dir: &Path) -> Result<PathBuf> {
-    fn rec(dir: &Path, out: &mut Vec<PathBuf>) {
+fn ensure_xcode_project(root: &Path, native: &NativeConfig) -> Result<()> {
+    if native.workspace.is_none() && native.project.is_none() && root.join("project.yml").is_file()
+    {
+        let status = Command::new("xcodegen")
+            .arg("generate")
+            .current_dir(root)
+            .status()
+            .context("project.yml found without .xcodeproj; failed to run `xcodegen generate`")?;
+        if !status.success() {
+            bail!("xcodegen generate failed");
+        }
+    }
+    Ok(())
+}
+
+fn find_ext_recursive(dir: &Path, ext: &str) -> Result<PathBuf> {
+    fn rec(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("app") {
+            if path.extension().and_then(|e| e.to_str()) == Some(ext) {
                 out.push(path);
             } else if path.is_dir() {
-                rec(&path, out);
+                rec(&path, ext, out);
             }
         }
     }
-    let mut apps = Vec::new();
-    rec(dir, &mut apps);
-    apps.sort();
-    apps.into_iter()
+    let mut items = Vec::new();
+    rec(dir, ext, &mut items);
+    items.sort();
+    items
+        .into_iter()
         .next()
-        .with_context(|| format!("nsh package produced no .app under {}", dir.display()))
+        .with_context(|| format!("build produced no .{ext} under {}", dir.display()))
 }
 
 fn build_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
@@ -141,33 +879,6 @@ fn build_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
         bail!("release binary not found at {}", bin_path.display());
     }
     Ok(bin_path)
-}
-
-fn ship_gpui(root: &Path, config: &Config) -> Result<PathBuf> {
-    let gpui = config.gpui()?;
-    let bin_path = build_gpui(root, config)?;
-
-    let out_dir = root.join("target/apple-ship");
-    fs::create_dir_all(&out_dir)?;
-    let app = out_dir.join(format!("{}.app", config.product_name));
-    let executable = assemble_gpui_app(root, config, &bin_path, &app)?;
-
-    let identity = find_identity(Channel::DeveloperId, &config.team_id)?;
-    let entitlements = entitlements_path(root, &out_dir, gpui.entitlements.as_deref())?;
-    codesign_path(
-        &identity,
-        &app.join("Contents/MacOS").join(&executable),
-        Some(&entitlements),
-        true,
-    )?;
-    codesign_path(&identity, &app, Some(&entitlements), true)?;
-
-    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
-    create_dmg(&app, &dmg, &config.product_name)?;
-    codesign_path(&identity, &dmg, None, false)?;
-    notarize(&dmg, &config.team_id)?;
-    staple(&dmg)?;
-    Ok(dmg)
 }
 
 fn assemble_gpui_app(root: &Path, config: &Config, bin: &Path, dest: &Path) -> Result<String> {
@@ -327,81 +1038,18 @@ fn entitlements_path(root: &Path, out_dir: &Path, configured: Option<&str>) -> R
     Ok(path)
 }
 
-fn ship_native(root: &Path, config: &Config) -> Result<PathBuf> {
-    let native = config.native()?;
-    let archive = root.join("build/apple-ship.xcarchive");
-    if archive.exists() {
-        fs::remove_dir_all(&archive)?;
+fn app_store_entitlements_path(root: &Path, out_dir: &Path, config: &Config) -> Result<PathBuf> {
+    let repo_entitlements = root.join("packaging/app-store.entitlements");
+    if repo_entitlements.is_file() {
+        return Ok(repo_entitlements);
     }
-    let mut archive_cmd = Command::new("xcodebuild");
-    archive_cmd
-        .arg("archive")
-        .arg("-scheme")
-        .arg(&native.scheme)
-        .arg("-configuration")
-        .arg("Release")
-        .arg("-archivePath")
-        .arg(&archive)
-        .arg("-destination")
-        .arg("generic/platform=macOS")
-        .arg(format!("DEVELOPMENT_TEAM={}", config.team_id));
-    add_project_args(&mut archive_cmd, root, native);
-    let status = archive_cmd.current_dir(root).status()?;
-    if !status.success() {
-        bail!("xcodebuild archive failed");
-    }
-
-    let export_dir = root.join("build/apple-ship-export");
-    if export_dir.exists() {
-        fs::remove_dir_all(&export_dir)?;
-    }
-    fs::create_dir_all(&export_dir)?;
-    let plist_path = root.join("build/ExportOptions-developer-id.plist");
+    let path = out_dir.join("app-store.entitlements");
+    fs::create_dir_all(out_dir)?;
     fs::write(
-        &plist_path,
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>method</key>
-    <string>developer-id</string>
-    <key>teamID</key>
-    <string>{}</string>
-    <key>signingStyle</key>
-    <string>automatic</string>
-</dict>
-</plist>
-"#,
-            config.team_id
-        ),
+        &path,
+        macos::app_store_entitlements_template(&config.team_id, &config.bundle_id),
     )?;
-    let status = Command::new("xcodebuild")
-        .args([
-            "-exportArchive",
-            "-archivePath",
-            &archive.to_string_lossy(),
-            "-exportPath",
-            &export_dir.to_string_lossy(),
-            "-exportOptionsPlist",
-            &plist_path.to_string_lossy(),
-        ])
-        .current_dir(root)
-        .status()?;
-    if !status.success() {
-        bail!("xcodebuild -exportArchive failed");
-    }
-
-    let app = find_app(&export_dir)?;
-    let out_dir = root.join("target/apple-ship");
-    fs::create_dir_all(&out_dir)?;
-    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
-    create_dmg(&app, &dmg, &config.product_name)?;
-    let identity = find_identity(Channel::DeveloperId, &config.team_id)?;
-    codesign_path(&identity, &dmg, None, false)?;
-    notarize(&dmg, &config.team_id)?;
-    staple(&dmg)?;
-    Ok(dmg)
+    Ok(path)
 }
 
 fn add_project_args(cmd: &mut Command, root: &Path, native: &NativeConfig) {
@@ -412,19 +1060,20 @@ fn add_project_args(cmd: &mut Command, root: &Path, native: &NativeConfig) {
     }
 }
 
-fn find_app(dir: &Path) -> Result<PathBuf> {
-    let mut apps = Vec::new();
+fn find_ext_direct(dir: &Path, ext: &str) -> Result<PathBuf> {
+    let mut items = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("app") {
-                apps.push(path);
+            if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+                items.push(path);
             }
         }
     }
-    apps.into_iter()
+    items
+        .into_iter()
         .next()
-        .with_context(|| format!("export produced no .app in {}", dir.display()))
+        .with_context(|| format!("export produced no .{ext} in {}", dir.display()))
 }
 
 #[cfg(test)]

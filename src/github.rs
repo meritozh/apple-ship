@@ -2,7 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::RELEASE_ENV;
 
@@ -102,6 +102,76 @@ pub fn list_secrets(repo: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Extract `owner/repo` from a GitHub SSH or HTTPS remote URL.
+pub fn parse_github_repo_slug(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+    let slug = rest.trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<&str> = slug.split('/').collect();
+    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+        Some(format!("{}/{}", parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+/// Ensure a read-only SSH deploy key is registered on a GitHub repository.
+/// Returns `Ok(true)` if newly added, `Ok(false)` if already present.
+pub fn ensure_read_only_deploy_key(repo: &str, title: &str, public_key: &str) -> Result<bool> {
+    let pub_key_body = public_key
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let path = format!("repos/{repo}/keys");
+    let list_out = gh(&["api", &path])?;
+    if list_out.status.success() {
+        if let Ok(Value::Array(keys)) = serde_json::from_slice::<Value>(&list_out.stdout) {
+            for k in keys {
+                if let Some(existing) = k.get("key").and_then(|v| v.as_str()) {
+                    let existing_body = existing
+                        .split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if existing_body == pub_key_body {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
+    let payload = json!({
+        "title": title,
+        "key": public_key.trim(),
+        "read_only": true,
+    });
+    let mut child = Command::new("gh")
+        .args(["api", "--method", "POST", &path, "--input", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn `gh api` for deploy key")?;
+    child
+        .stdin
+        .as_mut()
+        .context("gh stdin")?
+        .write_all(payload.to_string().as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "failed to add read-only deploy key on {repo}: {}",
+            stderr(&output)
+        );
+    }
+    Ok(true)
+}
+
 fn gh(args: &[&str]) -> Result<std::process::Output> {
     Command::new("gh")
         .args(args)
@@ -116,5 +186,27 @@ fn stderr(output: &std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     } else {
         t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_slugs() {
+        assert_eq!(
+            parse_github_repo_slug("git@github.com:meritozh/apple-vault.git").as_deref(),
+            Some("meritozh/apple-vault")
+        );
+        assert_eq!(
+            parse_github_repo_slug("https://github.com/meritozh/apple-vault.git").as_deref(),
+            Some("meritozh/apple-vault")
+        );
+        assert_eq!(
+            parse_github_repo_slug("https://github.com/meritozh/apple-vault").as_deref(),
+            Some("meritozh/apple-vault")
+        );
+        assert_eq!(parse_github_repo_slug("/tmp/local-vault.git"), None);
     }
 }

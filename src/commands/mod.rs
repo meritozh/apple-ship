@@ -1,4 +1,10 @@
+pub mod account;
+pub mod cert;
 pub mod ci;
+pub mod deploy;
+pub mod device;
+pub mod profile;
 pub mod refresh;
 pub mod release;
 pub mod setup;
+pub mod ship;

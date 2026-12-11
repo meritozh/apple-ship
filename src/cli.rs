@@ -4,34 +4,147 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::commands::{ci, refresh, release, setup};
+use crate::commands::{account, cert, ci, deploy, device, profile, refresh, release, setup, ship};
 use crate::config;
 use crate::detect;
-use crate::policy::{Channel, Kind};
+use crate::policy::{Channel, Kind, Platform};
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
+    let global_account = cli.account;
     match cli.command {
+        Commands::Account { command } => match command {
+            AccountCommands::Add {
+                name,
+                vault,
+                issuer,
+                key,
+                key_id,
+                team,
+                no_verify,
+            } => account::add(account::AddOptions {
+                name,
+                vault,
+                issuer,
+                key,
+                key_id,
+                team,
+                no_verify,
+            }),
+            AccountCommands::List => account::list(),
+            AccountCommands::Use { name } => account::use_account(&name),
+            AccountCommands::Remove { name } => account::remove(&name),
+        },
+        Commands::Cert { command } => match command {
+            CertCommands::List => cert::list(global_account.as_deref()),
+            CertCommands::Import {
+                path,
+                password_stdin,
+            } => cert::import(global_account.as_deref(), path, password_stdin),
+            CertCommands::Sync {
+                cert_type,
+                create,
+                install,
+            } => cert::sync(cert::SyncOptions {
+                account: global_account,
+                cert_type,
+                create,
+                install,
+            }),
+        },
+        Commands::Device { command } => match command {
+            DeviceCommands::List => device::list(global_account.as_deref()),
+            DeviceCommands::Add { udid, name } => {
+                device::add(global_account.as_deref(), udid, name)
+            }
+        },
+        Commands::Profile { command } => match command {
+            ProfileCommands::List { platform } => {
+                profile::list(global_account.as_deref(), platform)
+            }
+            ProfileCommands::Sync {
+                platform,
+                channel,
+                bundle_id,
+                name,
+                kind,
+                install,
+                create_cert,
+            } => profile::sync(profile::SyncOptions {
+                account: global_account,
+                platform,
+                channel,
+                bundle_id,
+                app_name: name,
+                kind,
+                install,
+                create_cert,
+            }),
+        },
+        Commands::Deploy {
+            platform,
+            device,
+            kind,
+            no_launch,
+        } => deploy::run(deploy::DeployOptions {
+            account: global_account,
+            platform,
+            device_query: device,
+            kind,
+            no_launch,
+        }),
+        Commands::Ship {
+            platform,
+            channel,
+            kind,
+            upload,
+            no_sync,
+            create_cert,
+        } => ship::run(ship::ShipOptions {
+            account: global_account,
+            platform,
+            channel,
+            kind,
+            upload,
+            sync: !no_sync,
+            create_cert,
+        }),
         Commands::Setup {
+            platform,
             channel,
             cert,
+            vault_key,
+            create_cert,
             kind,
             password_stdin,
             apple_id,
             api_key,
             api_issuer,
         } => setup::run(setup::Options {
+            account: global_account,
+            platform,
             channel,
             cert,
+            vault_key,
+            create_cert,
             kind,
             password_stdin,
             apple_id,
             api_key,
             api_issuer,
         }),
-        Commands::Refresh { kind, channel } => refresh::run(kind, channel),
+        Commands::Refresh {
+            platform,
+            kind,
+            channel,
+        } => refresh::run(platform, kind, channel),
         Commands::Release { spec, kind } => release::run(&spec, kind),
-        Commands::Ci { channel, kind } => ci::run(channel, kind),
+        Commands::Ci {
+            platform,
+            channel,
+            kind,
+            no_upload,
+        } => ci::run(platform, channel, kind, !no_upload),
         Commands::WarmCache { kind } => ci::warm_cache(kind),
         Commands::NshVersion => {
             let cwd = env::current_dir()?;
@@ -47,42 +160,113 @@ pub fn run() -> Result<()> {
 #[derive(Parser)]
 #[command(
     name = "apple-ship",
-    about = "One-command GitHub Actions CI setup for shipping a macOS app",
+    about = "Minimal Apple account, cert, profile, build, deploy, and CI shipping CLI for macOS & iOS",
     version
 )]
 struct Cli {
+    /// Override the default Apple account name
+    #[arg(long, global = true, env = "APPLE_SHIP_ACCOUNT")]
+    account: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Configure this repository's GitHub Actions shipping workflow
-    Setup {
-        /// developer-id (direct distribution) or app-store
+    /// Manage Apple developer accounts backed by private Git vaults
+    Account {
+        #[command(subcommand)]
+        command: AccountCommands,
+    },
+    /// Manage signing certificates in the private vault & App Store Connect
+    Cert {
+        #[command(subcommand)]
+        command: CertCommands,
+    },
+    /// Manage registered iOS devices & discover connected physical devices
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommands,
+    },
+    /// Manage Bundle IDs & provisioning profiles in the private vault & App Store Connect
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommands,
+    },
+    /// Build, sign, install, and launch directly on a connected physical device (iOS or macOS)
+    Deploy {
+        /// Target platform (ios or macos)
+        #[arg(long, value_enum, default_value_t = Platform::Ios)]
+        platform: Platform,
+        /// Target iOS device name, UDID, or CoreDevice identifier (auto-selected if omitted)
+        #[arg(long)]
+        device: Option<String>,
+        /// Skip auto-detect and build for this kind
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
+        /// Install onto the device without launching the app
+        #[arg(long)]
+        no_launch: bool,
+    },
+    /// Build, sign, package, and optionally upload/notarize locally using the vault
+    Ship {
+        /// Target platform (macos or ios)
+        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
+        platform: Platform,
+        /// Signing channel (developer-id, app-store, adhoc, development)
         #[arg(long, value_enum)]
         channel: Channel,
-        /// PKCS#12 file, or a folder of .cer/.p12 files (channel selects the matching cert)
+        /// Skip auto-detect and build for this kind
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
+        /// Upload App Store builds (.pkg / .ipa) to App Store Connect / TestFlight
         #[arg(long)]
-        cert: PathBuf,
+        upload: bool,
+        /// Use existing Vault certs/profiles without contacting App Store Connect first
+        #[arg(long)]
+        no_sync: bool,
+        /// Explicitly allow creating a new Developer ID certificate if none exists in the vault
+        #[arg(long)]
+        create_cert: bool,
+    },
+    /// Configure this repository's GitHub Actions shipping workflow
+    Setup {
+        /// Target platform (macos or ios)
+        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
+        platform: Platform,
+        /// Signing channel (developer-id, app-store, adhoc)
+        #[arg(long, value_enum)]
+        channel: Channel,
+        /// Legacy mode: upload a local PKCS#12 file or folder instead of using the Git vault
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Custom SSH private key file for CI read-only access to the private vault
+        #[arg(long)]
+        vault_key: Option<PathBuf>,
+        /// Explicitly allow creating a new Developer ID certificate if missing from the vault
+        #[arg(long)]
+        create_cert: bool,
         /// Skip auto-detect and configure workflow for this kind
         #[arg(long, value_enum)]
         kind: Option<Kind>,
-        /// Read the PKCS#12 password from stdin instead of prompting
+        /// Legacy mode: read the PKCS#12 password from stdin instead of prompting
         #[arg(long)]
         password_stdin: bool,
-        /// Apple ID email for notarytool (Developer ID). Prompted if omitted.
+        /// Legacy mode: Apple ID email for notarytool (Developer ID)
         #[arg(long)]
         apple_id: Option<String>,
-        /// App Store Connect API key .p8 (alternative to Apple ID)
+        /// Legacy mode: App Store Connect API key .p8
         #[arg(long)]
         api_key: Option<PathBuf>,
-        /// App Store Connect issuer UUID (with --api-key)
+        /// Legacy mode: App Store Connect issuer UUID (with --api-key)
         #[arg(long)]
         api_issuer: Option<String>,
     },
-    /// Regenerate .github/workflows/macos-ship.yml without re-uploading secrets
+    /// Regenerate shipping workflow without re-uploading secrets
     Refresh {
+        /// Target platform (macos or ios)
+        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
+        platform: Platform,
         /// Skip auto-detect and configure workflow for this kind
         #[arg(long, value_enum)]
         kind: Option<Kind>,
@@ -98,13 +282,19 @@ enum Commands {
         #[arg(long, value_enum)]
         kind: Option<Kind>,
     },
-    /// Build, sign, and notarize. Only runs on GitHub Actions.
+    /// Build, sign, notarize, or upload to App Store Connect. Only runs on GitHub Actions.
     Ci {
+        /// Target platform (macos or ios)
+        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
+        platform: Platform,
         #[arg(long, value_enum)]
         channel: Channel,
         /// Skip auto-detect and build for this kind
         #[arg(long, value_enum)]
         kind: Option<Kind>,
+        /// Skip uploading App Store artifacts to App Store Connect
+        #[arg(long)]
+        no_upload: bool,
     },
     /// Build without signing to warm the default-branch Rust CI cache
     WarmCache {
@@ -114,4 +304,117 @@ enum Commands {
     },
     /// Print the NSH CLI release tag (e.g. v0.8.0) matching this repo, if detected
     NshVersion,
+}
+
+#[derive(Subcommand)]
+enum AccountCommands {
+    /// Add an Apple developer account (clones an existing vault, or initializes an empty one)
+    Add {
+        /// Local account name (e.g. personal, work)
+        name: String,
+        /// Private Git repository URL used as the vault
+        #[arg(long)]
+        vault: String,
+        /// App Store Connect Issuer UUID (required when initializing a new empty vault)
+        #[arg(long)]
+        issuer: Option<String>,
+        /// App Store Connect API key .p8 file (required when initializing a new empty vault)
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// App Store Connect Key ID (inferred from AuthKey_<ID>.p8 if omitted)
+        #[arg(long)]
+        key_id: Option<String>,
+        /// 10-character Apple Team ID (required when initializing a new empty vault)
+        #[arg(long)]
+        team: Option<String>,
+        /// Skip verifying credentials against App Store Connect API
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// List configured Apple accounts
+    List,
+    /// Set the default Apple account
+    Use {
+        /// Account name
+        name: String,
+    },
+    /// Remove a local account entry (does not touch the remote vault)
+    Remove {
+        /// Account name
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CertCommands {
+    /// List certificates in the vault and App Store Connect
+    List,
+    /// Import an existing local .p12 certificate (with its password) into the private vault
+    Import {
+        /// Path to the .p12 file
+        path: PathBuf,
+        /// Read the .p12 password from stdin instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Ensure signing certificates exist in the vault (issues missing certs via ASC API)
+    Sync {
+        /// Which certificate type to sync
+        #[arg(long = "type", value_enum, default_value_t = cert::CertTypeArg::All)]
+        cert_type: cert::CertTypeArg,
+        /// Explicitly allow creating a new Developer ID certificate (guarded by default)
+        #[arg(long)]
+        create: bool,
+        /// Also install synced certificates into the local macOS login keychain (opt-in)
+        #[arg(long)]
+        install: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceCommands {
+    /// List connected physical iOS devices and devices registered in App Store Connect
+    List,
+    /// Register an iOS device (auto-discovers connected devices if UDID is omitted)
+    Add {
+        /// Device UDID (omit to auto-register all available connected physical iOS devices)
+        udid: Option<String>,
+        /// Custom device display name (used when passing an explicit UDID)
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileCommands {
+    /// List provisioning profiles in the vault and App Store Connect
+    List {
+        /// Filter by platform
+        #[arg(long, value_enum)]
+        platform: Option<Platform>,
+    },
+    /// Ensure Bundle ID and provisioning profile exist and are up to date in the vault
+    Sync {
+        /// Target platform (macos or ios)
+        #[arg(long, value_enum)]
+        platform: Platform,
+        /// Profile channel (development, adhoc, app-store)
+        #[arg(long, value_enum)]
+        channel: Channel,
+        /// Explicit Bundle ID (auto-detected from current repo if omitted)
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// App display name used if registering a new Bundle ID
+        #[arg(long)]
+        name: Option<String>,
+        /// Skip auto-detect when resolving repo metadata
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
+        /// Also copy the profile into Xcode's Provisioning Profiles directories
+        #[arg(long)]
+        install: bool,
+        /// Explicitly allow creating a new Developer ID certificate if needed
+        #[arg(long)]
+        create_cert: bool,
+    },
 }

@@ -1,0 +1,180 @@
+use std::env;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+
+use crate::account;
+use crate::bundle::{self, AscKeyCreds, SigningContext};
+use crate::cert::CertRole;
+use crate::commands::{cert, profile};
+use crate::config;
+use crate::detect;
+use crate::macos::{self, TempKeychain};
+use crate::policy::{self, Channel, Kind, Platform};
+use crate::vault::{self, Vault};
+
+pub struct ShipOptions {
+    pub account: Option<String>,
+    pub platform: Platform,
+    pub channel: Channel,
+    pub kind: Option<Kind>,
+    pub upload: bool,
+    pub sync: bool,
+    pub create_cert: bool,
+}
+
+pub fn run(opts: ShipOptions) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let root = config::find_root(&cwd)?;
+    let kind = match opts.kind {
+        Some(k) => k,
+        None => detect::detect_kind(&root)?,
+    };
+
+    let (_acc_name, vault) = account::open_vault(opts.account.as_deref())?;
+    let artifact = ship_with_vault(
+        &root,
+        &vault,
+        opts.platform,
+        opts.channel,
+        kind,
+        opts.sync,
+        opts.create_cert,
+        opts.upload,
+    )?;
+    println!("ok        artifact ready at {}", artifact.display());
+    Ok(())
+}
+
+/// Core Vault-backed shipping flow shared by both local `apple-ship ship` and `apple-ship ci`.
+#[allow(clippy::too_many_arguments)]
+pub fn ship_with_vault(
+    root: &std::path::Path,
+    vault: &Vault,
+    platform: Platform,
+    channel: Channel,
+    kind: Kind,
+    sync_with_asc: bool,
+    allow_create_dev_id: bool,
+    upload: bool,
+) -> Result<PathBuf> {
+    let manifest = vault.read_manifest()?;
+    let p8_pem = vault.read_api_key_p8()?;
+    let cfg = detect::resolve_config(root, kind, &manifest.team_id)?;
+
+    let required_roles = policy::required_cert_roles(platform, channel);
+    let mut loaded_certs = Vec::new();
+    let profile_entry = if sync_with_asc {
+        let asc = vault.asc_client()?;
+        for &role in &required_roles {
+            let synced = cert::ensure_cert_in_vault(vault, &asc, role, allow_create_dev_id)?;
+            loaded_certs.push((role, synced.vault_cert));
+        }
+        if policy::profile_type(platform, channel).is_some() {
+            Some(profile::ensure_profile_in_vault(
+                vault,
+                &asc,
+                platform,
+                channel,
+                &cfg.bundle_id,
+                &cfg.product_name,
+                allow_create_dev_id,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        // Read-only vault mode (e.g. CI with read-only deploy key): read directly from Vault.
+        let all_certs = vault.list_certs()?;
+        for &role in &required_roles {
+            let slug = vault::role_slug(role);
+            let found = all_certs
+                .iter()
+                .find(|c| c.meta.role == slug)
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "vault is missing a `{}` certificate. Run `apple-ship cert sync` locally first.",
+                        role.as_str()
+                    )
+                })?;
+            loaded_certs.push((role, found));
+        }
+        if policy::profile_type(platform, channel).is_some() {
+            let found = profile::find_vault_profile(vault, platform, channel, &cfg.bundle_id)?
+                .with_context(|| {
+                    format!(
+                        "vault is missing {platform} {channel} profile for `{}`. Run `apple-ship profile sync --platform {platform} --channel {channel}` locally first.",
+                        cfg.bundle_id
+                    )
+                })?;
+            Some(found)
+        } else {
+            None
+        }
+    };
+
+    // Create a disposable temporary keychain (never modifies login.keychain).
+    let keychain = TempKeychain::create()?;
+    let mut app_identity = None;
+    let mut installer_identity = None;
+
+    for (role, vc) in &loaded_certs {
+        keychain.import_p12_file(&vc.p12_path, &vc.meta.password)?;
+        let prefix = match role {
+            CertRole::DeveloperIdApplication => "Developer ID Application:",
+            CertRole::AppleDistribution => "Apple Distribution:",
+            CertRole::MacInstallerDistribution => "3rd Party Mac Developer Installer:",
+            CertRole::AppleDevelopment => "Apple Development:",
+            CertRole::DeveloperIdInstaller => "Developer ID Installer:",
+            CertRole::Unknown => "",
+        };
+        let resolved = keychain
+            .find_identity(prefix, &manifest.team_id)
+            .unwrap_or_else(|_| vc.meta.common_name.clone());
+        if *role == policy::application_role(channel) {
+            app_identity = Some(resolved);
+        } else if *role == CertRole::MacInstallerDistribution {
+            installer_identity = Some(resolved);
+        }
+    }
+
+    let app_identity = app_identity.context("failed to resolve signing identity from vault")?;
+    let asc_key = AscKeyCreds {
+        key_id: manifest.api_key_id.clone(),
+        issuer_id: manifest.issuer_id.clone(),
+        p8_pem: p8_pem.clone(),
+    };
+    let ctx = SigningContext {
+        keychain: &keychain,
+        team_id: &manifest.team_id,
+        app_identity,
+        installer_identity,
+        profile: profile_entry,
+        asc_key: Some(asc_key),
+    };
+
+    println!(
+        "shipping  {} v{} ({})  platform={platform}  channel={channel}  team={}",
+        cfg.product_name, cfg.version, cfg.kind, cfg.team_id
+    );
+    let artifact = bundle::ship(root, &cfg, platform, channel, &ctx)?;
+    println!("artifact  {}", artifact.display());
+
+    if upload && channel == Channel::AppStore {
+        println!(
+            "upload    uploading {} to App Store Connect ({platform})...",
+            artifact.display()
+        );
+        macos::upload_to_app_store(
+            &artifact,
+            platform,
+            &manifest.api_key_id,
+            &manifest.issuer_id,
+            &p8_pem,
+        )?;
+        println!("uploaded  App Store Connect / TestFlight upload succeeded");
+    }
+
+    Ok(artifact)
+}

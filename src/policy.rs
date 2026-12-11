@@ -1,4 +1,45 @@
+use crate::asc::{AscBundleIdPlatform, AscProfileType};
 use crate::cert::CertRole;
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Platform {
+    #[value(name = "macos")]
+    MacOs,
+    #[value(name = "ios")]
+    Ios,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MacOs => "macos",
+            Self::Ios => "ios",
+        }
+    }
+
+    pub fn profile_extension(self) -> &'static str {
+        match self {
+            Self::MacOs => "provisionprofile",
+            Self::Ios => "mobileprovision",
+        }
+    }
+
+    pub fn bundle_id_platform(self) -> AscBundleIdPlatform {
+        match self {
+            Self::MacOs => AscBundleIdPlatform::MacOs,
+            Self::Ios => AscBundleIdPlatform::Ios,
+        }
+    }
+}
+
+impl std::fmt::Display for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, clap::ValueEnum, serde::Serialize, serde::Deserialize,
@@ -9,6 +50,10 @@ pub enum Channel {
     DeveloperId,
     #[value(name = "app-store")]
     AppStore,
+    #[value(name = "adhoc")]
+    Adhoc,
+    #[value(name = "development")]
+    Development,
 }
 
 impl Channel {
@@ -16,6 +61,8 @@ impl Channel {
         match self {
             Self::DeveloperId => "developer-id",
             Self::AppStore => "app-store",
+            Self::Adhoc => "adhoc",
+            Self::Development => "development",
         }
     }
 }
@@ -55,7 +102,7 @@ impl std::fmt::Display for Kind {
     }
 }
 
-/// GitHub secret that holds the p12, and the secret that holds its password.
+/// Legacy GitHub secret names (used when setting up without a Vault).
 pub fn secrets_for_role(role: CertRole) -> Option<(&'static str, &'static str)> {
     match role {
         CertRole::DeveloperIdApplication => {
@@ -77,15 +124,53 @@ pub fn secrets_for_role(role: CertRole) -> Option<(&'static str, &'static str)> 
     }
 }
 
-pub fn ci_supports(channel: Channel) -> bool {
-    matches!(channel, Channel::DeveloperId)
+pub fn ci_supports(platform: Platform, channel: Channel) -> bool {
+    matches!(
+        (platform, channel),
+        (Platform::MacOs, Channel::DeveloperId | Channel::AppStore)
+            | (Platform::Ios, Channel::AppStore | Channel::Adhoc)
+    )
 }
 
 pub fn application_role(channel: Channel) -> CertRole {
     match channel {
         Channel::DeveloperId => CertRole::DeveloperIdApplication,
-        Channel::AppStore => CertRole::AppleDistribution,
+        Channel::AppStore | Channel::Adhoc => CertRole::AppleDistribution,
+        Channel::Development => CertRole::AppleDevelopment,
     }
+}
+
+/// All certificate roles required to sign & package for (platform, channel).
+pub fn required_cert_roles(platform: Platform, channel: Channel) -> Vec<CertRole> {
+    match (platform, channel) {
+        (Platform::MacOs, Channel::DeveloperId) => vec![CertRole::DeveloperIdApplication],
+        (Platform::MacOs, Channel::AppStore) => vec![
+            CertRole::AppleDistribution,
+            CertRole::MacInstallerDistribution,
+        ],
+        (Platform::MacOs, Channel::Development) => vec![CertRole::AppleDevelopment],
+        (Platform::MacOs, Channel::Adhoc) => vec![CertRole::AppleDistribution],
+        (Platform::Ios, Channel::AppStore | Channel::Adhoc) => vec![CertRole::AppleDistribution],
+        (Platform::Ios, Channel::Development) => vec![CertRole::AppleDevelopment],
+        (Platform::Ios, Channel::DeveloperId) => Vec::new(),
+    }
+}
+
+pub fn profile_type(platform: Platform, channel: Channel) -> Option<AscProfileType> {
+    match (platform, channel) {
+        (Platform::MacOs, Channel::DeveloperId) => None,
+        (Platform::MacOs, Channel::AppStore) => Some(AscProfileType::MacAppStore),
+        (Platform::MacOs, Channel::Development) => Some(AscProfileType::MacAppDevelopment),
+        (Platform::MacOs, Channel::Adhoc) => None,
+        (Platform::Ios, Channel::AppStore) => Some(AscProfileType::IosAppStore),
+        (Platform::Ios, Channel::Adhoc) => Some(AscProfileType::IosAppAdhoc),
+        (Platform::Ios, Channel::Development) => Some(AscProfileType::IosAppDevelopment),
+        (Platform::Ios, Channel::DeveloperId) => None,
+    }
+}
+
+pub fn profile_needs_devices(channel: Channel) -> bool {
+    matches!(channel, Channel::Development | Channel::Adhoc)
 }
 
 /// The single signing cert in `infos` that this channel requires.
@@ -120,23 +205,38 @@ mod tests {
             CertRole::AppleDistribution
         );
         assert_eq!(
-            secrets_for_role(CertRole::AppleDistribution),
-            Some((
-                "APPLE_CERTIFICATE_APP_STORE",
-                "APPLE_CERTIFICATE_APP_STORE_PASSWORD"
-            ))
+            required_cert_roles(Platform::MacOs, Channel::AppStore),
+            vec![
+                CertRole::AppleDistribution,
+                CertRole::MacInstallerDistribution
+            ]
+        );
+        assert_eq!(
+            required_cert_roles(Platform::Ios, Channel::AppStore),
+            vec![CertRole::AppleDistribution]
+        );
+    }
+
+    #[test]
+    fn profile_type_mapping() {
+        assert_eq!(profile_type(Platform::MacOs, Channel::DeveloperId), None);
+        assert_eq!(
+            profile_type(Platform::MacOs, Channel::AppStore),
+            Some(AscProfileType::MacAppStore)
+        );
+        assert_eq!(
+            profile_type(Platform::Ios, Channel::Development),
+            Some(AscProfileType::IosAppDevelopment)
+        );
+        assert_eq!(
+            profile_type(Platform::Ios, Channel::AppStore),
+            Some(AscProfileType::IosAppStore)
         );
     }
 
     #[test]
     fn development_certs_have_no_ship_secrets() {
         assert_eq!(secrets_for_role(CertRole::AppleDevelopment), None);
-    }
-
-    #[test]
-    fn ci_does_not_ship_app_store_yet() {
-        assert!(ci_supports(Channel::DeveloperId));
-        assert!(!ci_supports(Channel::AppStore));
     }
 
     #[test]

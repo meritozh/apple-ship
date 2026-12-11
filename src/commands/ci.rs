@@ -1,30 +1,63 @@
 use std::env;
+use std::fs;
+use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 
 use crate::bundle;
+use crate::commands::ship;
 use crate::config;
 use crate::detect;
 use crate::macos;
-use crate::policy::{self, Channel, Kind};
+use crate::policy::{self, Channel, Kind, Platform};
+use crate::vault::Vault;
 
-pub fn run(channel: Channel, kind: Option<Kind>) -> Result<()> {
+pub fn run(platform: Platform, channel: Channel, kind: Option<Kind>, upload: bool) -> Result<()> {
     macos::require_github_actions()?;
-    if !policy::ci_supports(channel) {
-        bail!(
-            "this apple-ship build ships {channel} artifacts in a later phase. Developer ID is implemented; App Store pkg export is not."
-        );
+    if !policy::ci_supports(platform, channel) {
+        bail!("apple-ship ci does not support platform={platform} channel={channel}");
     }
 
     let cwd = env::current_dir()?;
     let root = config::find_root(&cwd)?;
-    let team_id = macos::env_nonempty("APPLE_TEAM_ID")
-        .ok_or_else(|| anyhow::anyhow!("APPLE_TEAM_ID is missing or empty"))?;
     let kind = match kind {
         Some(k) => k,
         None => detect::detect_kind(&root)?,
     };
-    let config = detect::resolve_config(&root, kind, &team_id)?;
+
+    // Vault Mode A: pull certs, profiles, and ASC credentials live from the private Git vault.
+    if let (Some(vault_repo), Some(vault_key)) = (
+        macos::env_nonempty("APPLE_VAULT_REPO"),
+        macos::env_nonempty("APPLE_VAULT_KEY"),
+    ) {
+        let tmp = std::env::var("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let vault_dir = tmp.join("apple-ship-vault");
+        if vault_dir.exists() {
+            let _ = fs::remove_dir_all(&vault_dir);
+        }
+        println!("vault     cloning private vault...");
+        let vault = Vault::open_with_ssh_key(&vault_repo, &vault_dir, &vault_key)?;
+        let artifact =
+            ship::ship_with_vault(&root, &vault, platform, channel, kind, false, false, upload)?;
+        let _ = fs::remove_dir_all(&vault_dir);
+        macos::write_github_output("artifact", &artifact.to_string_lossy())?;
+        macos::write_github_output("channel", channel.as_str())?;
+        macos::write_github_output("platform", platform.as_str())?;
+        return Ok(());
+    }
+
+    // Legacy non-vault fallback (macOS Developer ID with APPLE_CERTIFICATE secrets).
+    if platform != Platform::MacOs || channel != Channel::DeveloperId {
+        bail!(
+            "APPLE_VAULT_REPO and APPLE_VAULT_KEY secrets are required for {platform} {channel}. Re-run `apple-ship setup --platform {platform} --channel {channel}`."
+        );
+    }
+
+    let team_id = macos::env_nonempty("APPLE_TEAM_ID")
+        .ok_or_else(|| anyhow::anyhow!("APPLE_TEAM_ID is missing or empty"))?;
+    let cfg = detect::resolve_config(&root, kind, &team_id)?;
 
     let role = policy::application_role(channel);
     let (cert_var, pass_var) = policy::secrets_for_role(role)
@@ -37,11 +70,12 @@ pub fn run(channel: Channel, kind: Option<Kind>) -> Result<()> {
 
     println!(
         "shipping  {} v{} ({})  channel={channel}  team={}",
-        config.product_name, config.version, config.kind, config.team_id
+        cfg.product_name, cfg.version, cfg.kind, cfg.team_id
     );
-    let artifact = bundle::ship_developer_id(&root, &config)?;
+    let artifact = bundle::ship_developer_id(&root, &cfg)?;
     macos::write_github_output("artifact", &artifact.to_string_lossy())?;
     macos::write_github_output("channel", channel.as_str())?;
+    macos::write_github_output("platform", platform.as_str())?;
     println!("artifact  {}", artifact.display());
     Ok(())
 }

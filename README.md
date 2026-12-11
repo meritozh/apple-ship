@@ -1,79 +1,122 @@
 # apple-ship
 
-One command to configure GitHub Actions CI for shipping a macOS **GPUI**,
-**NSH**, or **native Xcode** app. Run it **in the app repository**, not as
-install-time setup for this tool.
+Minimal Apple account, certificate, device, provisioning profile, local deploy,
+and GitHub Actions CI shipping CLI for **macOS** and **iOS** (**GPUI**, **NSH**,
+and **native Xcode** apps).
 
-Packaging never runs on your laptop. `setup` writes the workflow and GitHub
-secrets; `ci` runs only on a `macos-*` runner. No `apple-ship.toml` or
-hand-written `Info.plist` is required — metadata and version are read directly
-from `Cargo.toml` (for GPUI) or `project.yml`/Xcode project (for native).
+All signing assets — App Store Connect API Key (`.p8`), certificates (`.p12` +
+passwords), and provisioning profiles — live in your own **private Git Vault
+repository**. Nothing is stored in your macOS `login.keychain`: signing always
+uses a disposable temporary keychain that is deleted on exit.
 
 ```bash
 cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
 ```
 
+## 1. Account & Private Git Vault
+
+Create an empty private Git repository (e.g. `git@github.com:you/apple-ship-vault.git`),
+then initialize it once with an App Store Connect API Key (`.p8`):
+
+```bash
+apple-ship account add personal \
+  --vault git@github.com:you/apple-ship-vault.git \
+  --issuer <ISSUER_UUID> \
+  --key ~/Downloads/AuthKey_XXXXXXXXXX.p8 \
+  --team <TEAM_ID>
+```
+
+On any other Mac, just point to the existing vault — everything is restored automatically:
+
+```bash
+apple-ship account add personal --vault git@github.com:you/apple-ship-vault.git
+apple-ship account list
+apple-ship account use personal
+```
+
+## 2. Certificates, Devices & Profiles
+
+```bash
+# Inspect vault vs App Store Connect
+apple-ship cert list
+apple-ship device list
+apple-ship profile list
+
+# Import an existing .p12 (recommended for Developer ID certs)
+apple-ship cert import ~/Documents/certs/developerID_application.p12
+
+# Sync / issue missing certs into the vault (Developer ID requires explicit --create)
+apple-ship cert sync --type distribution
+apple-ship cert sync --type mac-installer
+apple-ship cert sync --type development
+
+# Auto-detect connected physical iOS devices and register missing UDIDs
+apple-ship device add
+
+# Register Bundle ID if needed and sync provisioning profile into the vault
+apple-ship profile sync --platform ios --channel development
+apple-ship profile sync --platform ios --channel app-store
+apple-ship profile sync --platform macos --channel app-store
+```
+
+## 3. One-Command Real Device Deploy (iOS & macOS)
+
+From an app repo (`native` or `nsh` for iOS; `native`, `nsh`, or `gpui` for macOS):
+
+```bash
+apple-ship deploy                    # iOS: discovers device, registers UDID, syncs dev cert/profile, builds, installs & launches
+apple-ship deploy --platform macos   # macOS: builds, signs, and opens the app
+```
+
+## 4. Local Build, Sign, Notarize & Upload
+
+```bash
+# macOS Developer ID notarized .dmg
+apple-ship ship --platform macos --channel developer-id
+
+# macOS App Store .pkg (add --upload to submit to TestFlight / App Store Connect)
+apple-ship ship --platform macos --channel app-store --upload
+
+# iOS App Store / TestFlight .ipa
+apple-ship ship --platform ios --channel app-store --upload
+
+# iOS Ad Hoc .ipa
+apple-ship ship --platform ios --channel adhoc
+```
+
+## 5. GitHub Actions CI Setup (Vault Mode)
+
 From the app repo:
 
 ```bash
-apple-ship setup --channel developer-id --cert ~/Documents/certs
-apple-ship setup --channel app-store --cert ~/Documents/certs
+apple-ship setup --platform macos --channel developer-id
+apple-ship setup --platform macos --channel app-store
+apple-ship setup --platform ios --channel app-store
 ```
 
-`--cert` may be a `.p12` or a folder. A folder is scanned for `.cer`/`.crt`/`.pem`
-whose subject matches the channel; the sibling `.p12` is used. `--channel` selects
-which certificate is required:
+`setup` syncs required certs/profiles into your vault, registers a reusable
+read-only SSH Deploy Key on the vault repo, writes only two secrets
+(`APPLE_VAULT_REPO` and `APPLE_VAULT_KEY`) to the app repo's GitHub Environment
+`release`, and generates `.github/workflows/macos-ship.yml` or
+`.github/workflows/ios-ship.yml`.
 
-| Channel | Required certificate | Result |
-|---|---|---|
-| `developer-id` | Developer ID Application | Notarized `.dmg` on tag / workflow_dispatch |
-| `app-store` | Apple Distribution | `.pkg` (not implemented in v0.1) |
+When certificates or profiles are rotated in the vault, all configured
+repositories automatically pick them up on the next CI run without re-running
+`setup`.
 
-A file that does not contain that certificate is an error. Passwords are
-prompted on a TTY (hidden). Non-TTY: `--password-stdin`.
+Legacy non-vault mode (`--cert <path.p12|dir>`) remains supported for backward
+compatibility.
 
-Kind is auto-detected from the repository. Pass `--kind gpui|nsh|native` to skip
-detection.
-
-`setup` writes `.github/workflows/macos-ship.yml` (a thin caller referencing
-this repository's reusable workflow `reusable-ship.yml@main`) and stores the
-cert in the GitHub Environment `release`. Commit and push the workflow, then
-dispatch **macOS Ship** on GitHub (or push a `v*` tag for Developer ID).
-
-Because the build and release steps live in `reusable-ship.yml@main`, updates
-to GitHub Actions dependencies in `apple-ship` take effect automatically across
-all repositories without modifying their workflow files.
-
-To migrate an older repository's workflow to the reusable workflow without
-re-uploading certificates:
+To regenerate a repository's workflow without modifying secrets:
 
 ```bash
-apple-ship refresh
+apple-ship refresh --platform macos
+apple-ship refresh --platform ios
 ```
-
-`apple-ship ci` is the job body. It exits unless `GITHUB_ACTIONS=true`.
-
-## GPUI projects
-
-For GPUI projects, `apple-ship` reads the version, package, and binary name
-directly from `Cargo.toml` (supporting both single-crate repos and Cargo
-workspaces). If an `Info.plist` exists in the repo, it is used and stamped with
-the `Cargo.toml` version; otherwise a standard `Info.plist` is generated
-automatically during CI bundling. Optional overrides can be placed in
-`[package.metadata.apple-ship]` (`bundle_id`, `product_name`).
-
-## NSH projects
-
-For NSH projects, `reusable-ship.yml` automatically pins the NSH CLI version to
-match the `nsh-core` (or `nsh-base`) version locked in `Cargo.lock` (falling
-back to `Cargo.toml`, or `latest` for pure TSX apps). Future upstream NSH
-releases therefore will not break packaging. Pass `nsh-version` to the reusable
-workflow to override.
 
 ## Release
 
-After setup, bump the version in `Cargo.toml` (or `project.yml` for native),
-commit, tag, and push:
+Bump the version in `Cargo.toml` / `nsh.json` / `project.yml`, commit, tag, and push:
 
 ```bash
 apple-ship release patch
@@ -81,6 +124,3 @@ apple-ship release minor
 apple-ship release major
 apple-ship release v1.2.3
 ```
-
-Developer ID `setup` also stores notarization credentials (Apple ID +
-app-specific password, or `--api-key` / `--api-issuer`).

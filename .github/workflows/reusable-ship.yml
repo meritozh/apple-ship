@@ -1,4 +1,4 @@
-name: Reusable macOS Ship
+name: Reusable Apple Ship
 
 on:
   workflow_call:
@@ -7,8 +7,13 @@ on:
         description: App kind (gpui, nsh, or native)
         required: true
         type: string
+      platform:
+        description: Target platform (macos or ios)
+        required: false
+        type: string
+        default: macos
       channel:
-        description: Signing channel (developer-id or app-store)
+        description: Signing channel (developer-id, app-store, or adhoc)
         required: false
         type: string
         default: developer-id
@@ -33,6 +38,7 @@ jobs:
       github.event_name == 'push' &&
       !startsWith(github.ref, 'refs/tags/') &&
       !startsWith(github.event.head_commit.message, 'Release v') &&
+      inputs.platform == 'macos' &&
       (inputs.kind == 'gpui' || inputs.kind == 'nsh')
     runs-on: macos-latest
     concurrency:
@@ -82,12 +88,15 @@ jobs:
         run: apple-ship warm-cache --kind "${{ inputs.kind }}"
 
   ship:
-    name: Ship macOS
+    name: Ship ${{ inputs.platform }}
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     environment: ${{ inputs.environment }}
     runs-on: macos-latest
     env:
+      PLATFORM: ${{ inputs.platform }}
       CHANNEL: ${{ inputs.channel }}
+      APPLE_VAULT_REPO: ${{ secrets.APPLE_VAULT_REPO }}
+      APPLE_VAULT_KEY: ${{ secrets.APPLE_VAULT_KEY }}
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       APPLE_CERTIFICATE_APP_STORE: ${{ secrets.APPLE_CERTIFICATE_APP_STORE }}
@@ -109,7 +118,7 @@ jobs:
       - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "macos-ship-${{ inputs.kind }}"
+          shared-key: "${{ inputs.platform }}-ship-${{ inputs.kind }}"
           save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Metal toolchain
@@ -147,17 +156,17 @@ jobs:
 
       - name: Ship
         id: ship
-        run: apple-ship ci --channel "$CHANNEL" --kind "${{ inputs.kind }}"
+        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: macos-${{ env.CHANNEL }}
+          name: ${{ env.PLATFORM }}-${{ env.CHANNEL }}
           path: ${{ steps.ship.outputs.artifact }}
           if-no-files-found: error
 
       - name: GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') && env.CHANNEL == 'developer-id'
+        if: startsWith(github.ref, 'refs/tags/') && env.PLATFORM == 'macos' && env.CHANNEL == 'developer-id'
         uses: softprops/action-gh-release@v3
         with:
           files: ${{ steps.ship.outputs.artifact }}

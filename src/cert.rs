@@ -181,6 +181,262 @@ pub fn is_intermediate_cn(cn: &str) -> bool {
         || cn.contains("apple intermediate")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailedCertInfo {
+    pub info: CertInfo,
+    pub serial: String,
+    pub not_after: Option<String>,
+}
+
+impl CertRole {
+    pub fn to_asc_create_type(self) -> Option<crate::asc::AscCertificateType> {
+        use crate::asc::AscCertificateType;
+        match self {
+            Self::AppleDevelopment => Some(AscCertificateType::Development),
+            Self::AppleDistribution => Some(AscCertificateType::Distribution),
+            Self::MacInstallerDistribution => Some(AscCertificateType::MacInstallerDistribution),
+            Self::DeveloperIdApplication => Some(AscCertificateType::DeveloperIdApplication),
+            Self::DeveloperIdInstaller => Some(AscCertificateType::DeveloperIdInstaller),
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn matches_asc_type(self, ty: crate::asc::AscCertificateType) -> bool {
+        use crate::asc::AscCertificateType;
+        match self {
+            Self::AppleDevelopment => matches!(
+                ty,
+                AscCertificateType::Development
+                    | AscCertificateType::IosDevelopment
+                    | AscCertificateType::MacAppDevelopment
+            ),
+            Self::AppleDistribution => matches!(
+                ty,
+                AscCertificateType::Distribution
+                    | AscCertificateType::IosDistribution
+                    | AscCertificateType::MacAppDistribution
+            ),
+            Self::MacInstallerDistribution => {
+                matches!(ty, AscCertificateType::MacInstallerDistribution)
+            }
+            Self::DeveloperIdApplication => {
+                matches!(ty, AscCertificateType::DeveloperIdApplication)
+            }
+            Self::DeveloperIdInstaller => matches!(ty, AscCertificateType::DeveloperIdInstaller),
+            Self::Unknown => false,
+        }
+    }
+}
+
+pub fn normalize_serial(serial: &str) -> String {
+    let cleaned: String = serial
+        .trim()
+        .trim_start_matches("serial=")
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let trimmed = cleaned.trim_start_matches('0');
+    if trimmed.is_empty() && !cleaned.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn inspect_p12_detailed(path: &Path, password: &str) -> Result<Vec<DetailedCertInfo>> {
+    let pem = openssl_pkcs12_certs(path, password)?;
+    let mut infos = Vec::new();
+    for cert_pem in split_pem_certs(&pem) {
+        let detailed = inspect_pem_cert(&cert_pem)?;
+        if is_intermediate_cn(&detailed.info.common_name) || detailed.info.role == CertRole::Unknown
+        {
+            continue;
+        }
+        infos.push(detailed);
+    }
+    if infos.is_empty() {
+        bail!(
+            "{} contains no Developer ID, Apple Distribution, Development, or Installer certificate",
+            path.display()
+        );
+    }
+    Ok(infos)
+}
+
+pub fn inspect_der_cert(der: &[u8]) -> Result<DetailedCertInfo> {
+    let pem = der_to_pem(der)?;
+    inspect_pem_cert(&pem)
+}
+
+fn inspect_pem_cert(pem: &str) -> Result<DetailedCertInfo> {
+    let mut child = Command::new("openssl")
+        .args([
+            "x509", "-noout", "-subject", "-serial", "-enddate", "-nameopt", "RFC2253",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to spawn openssl x509")?;
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .context("openssl stdin")?
+            .write_all(pem.as_bytes())?;
+    }
+    let output = child.wait_with_output().context("openssl x509")?;
+    if !output.status.success() {
+        bail!(
+            "openssl x509 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut subject = None;
+    let mut serial = None;
+    let mut not_after = None;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.starts_with("subject=") {
+            subject = Some(line.to_string());
+        } else if let Some(val) = line.strip_prefix("serial=") {
+            serial = Some(normalize_serial(val));
+        } else if let Some(val) = line.strip_prefix("notAfter=") {
+            not_after = Some(val.trim().to_string());
+        }
+    }
+    let subject = subject.context("openssl x509 output missing subject")?;
+    let info = classify_subject(&subject)?;
+    let serial = serial.context("openssl x509 output missing serial")?;
+    Ok(DetailedCertInfo {
+        info,
+        serial,
+        not_after,
+    })
+}
+
+fn der_to_pem(der: &[u8]) -> Result<String> {
+    let mut child = Command::new("openssl")
+        .args(["x509", "-inform", "DER", "-outform", "PEM"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to spawn openssl x509 DER->PEM")?;
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .context("openssl stdin")?
+            .write_all(der)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "openssl x509 DER->PEM failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn generate_csr_and_key(common_name: &str) -> Result<(String, String)> {
+    let dir = std::env::temp_dir().join(format!("apple-ship-csr-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let key_path = dir.join("private.key");
+    let csr_path = dir.join("request.csr");
+    let subj = format!("/CN={common_name}");
+    let output = Command::new("openssl")
+        .args([
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &key_path.to_string_lossy(),
+            "-out",
+            &csr_path.to_string_lossy(),
+            "-subj",
+            &subj,
+        ])
+        .output()
+        .context("failed to run openssl req")?;
+    let result = if output.status.success() {
+        let key_pem = fs::read_to_string(&key_path)?;
+        let csr_pem = fs::read_to_string(&csr_path)?;
+        Ok((key_pem, csr_pem))
+    } else {
+        Err(anyhow::anyhow!(
+            "openssl req failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    };
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+pub fn build_p12(key_pem: &str, cert_der: &[u8], password: &str) -> Result<Vec<u8>> {
+    let cert_pem = der_to_pem(cert_der)?;
+    let dir = std::env::temp_dir().join(format!("apple-ship-p12-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let key_path = dir.join("private.key");
+    let cert_path = dir.join("cert.pem");
+    let p12_path = dir.join("out.p12");
+    fs::write(&key_path, key_pem)?;
+    fs::write(&cert_path, &cert_pem)?;
+
+    let mut args = vec![
+        "pkcs12".to_string(),
+        "-export".to_string(),
+        "-inkey".to_string(),
+        key_path.to_string_lossy().into_owned(),
+        "-in".to_string(),
+        cert_path.to_string_lossy().into_owned(),
+        "-out".to_string(),
+        p12_path.to_string_lossy().into_owned(),
+        "-passout".to_string(),
+        "env:APPLE_SHIP_P12_PASS".to_string(),
+    ];
+    if openssl_pkcs12_needs_legacy(&openssl_version_line()?) {
+        args.push("-legacy".to_string());
+    }
+
+    let output = Command::new("openssl")
+        .args(&args)
+        .env("APPLE_SHIP_P12_PASS", password)
+        .output()
+        .context("failed to run openssl pkcs12 -export")?;
+    let result = if output.status.success() {
+        Ok(fs::read(&p12_path)?)
+    } else {
+        Err(anyhow::anyhow!(
+            "openssl pkcs12 -export failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    };
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+pub fn generate_random_password() -> Result<String> {
+    let output = Command::new("openssl")
+        .args(["rand", "-hex", "20"])
+        .output()
+        .context("failed to run openssl rand")?;
+    if !output.status.success() {
+        bail!(
+            "openssl rand failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 pub fn inspect_p12(path: &Path, password: &str) -> Result<Vec<CertInfo>> {
     let pem = openssl_pkcs12_certs(path, password)?;
     let mut infos = Vec::new();
@@ -569,5 +825,54 @@ mod tests {
         std::fs::remove_file(dir.path().join("developerID_application.p12")).unwrap();
         let err = resolve_p12(dir.path(), CertRole::DeveloperIdApplication).unwrap_err();
         assert!(err.to_string().contains("sibling .p12"));
+    }
+
+    #[test]
+    fn normalizes_hex_serials() {
+        assert_eq!(normalize_serial("serial=00A1:b2:C3"), "A1B2C3");
+        assert_eq!(normalize_serial("0000"), "0");
+        assert_eq!(normalize_serial("1F2E3D"), "1F2E3D");
+    }
+
+    #[test]
+    fn builds_and_inspects_p12_roundtrip() {
+        let (key_pem, csr_pem) =
+            generate_csr_and_key("Apple Distribution: Test (N59353RP3W)").unwrap();
+        assert!(key_pem.contains("PRIVATE KEY"));
+        assert!(csr_pem.contains("CERTIFICATE REQUEST"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("k.pem");
+        let cer_der = dir.path().join("c.der");
+        fs::write(&key_path, &key_pem).unwrap();
+        let status = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-key",
+                &key_path.to_string_lossy(),
+                "-outform",
+                "DER",
+                "-out",
+                &cer_der.to_string_lossy(),
+                "-days",
+                "30",
+                "-subj",
+                "/CN=Apple Distribution: Test (N59353RP3W)/OU=N59353RP3W/O=Test/C=US",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let der_bytes = fs::read(&cer_der).unwrap();
+        let p12 = build_p12(&key_pem, &der_bytes, "test-pass-123").unwrap();
+        let p12_path = dir.path().join("bundle.p12");
+        fs::write(&p12_path, &p12).unwrap();
+
+        let detailed = inspect_p12_detailed(&p12_path, "test-pass-123").unwrap();
+        assert_eq!(detailed.len(), 1);
+        assert_eq!(detailed[0].info.role, CertRole::AppleDistribution);
+        assert_eq!(detailed[0].info.team_id, "N59353RP3W");
+        assert!(!detailed[0].serial.is_empty());
     }
 }
