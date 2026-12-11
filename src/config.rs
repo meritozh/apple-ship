@@ -54,6 +54,8 @@ pub struct NshConfig {
     pub nsh_json: Option<String>,
     pub cargo_toml: Option<String>,
     pub entitlements: Option<String>,
+    pub has_updater: bool,
+    pub updater_github: Option<String>,
 }
 
 #[derive(Clone, Debug)]

@@ -58,7 +58,12 @@ pub fn run(
             Some(&vault_dir),
         )?;
         let _ = fs::remove_dir_all(&vault_dir);
+        let release_files: Vec<String> = bundle::release_files_for(&artifact)
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         macos::write_github_output("artifact", &artifact.to_string_lossy())?;
+        macos::write_github_output_multiline("release_files", &release_files)?;
         macos::write_github_output("channel", channel.as_str())?;
         macos::write_github_output("platform", platform.as_str())?;
         return Ok(());
@@ -89,7 +94,12 @@ pub fn run(
         cfg.product_name, cfg.version, cfg.kind, cfg.team_id
     );
     let artifact = bundle::ship_developer_id(&root, &cfg)?;
+    let release_files: Vec<String> = bundle::release_files_for(&artifact)
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     macos::write_github_output("artifact", &artifact.to_string_lossy())?;
+    macos::write_github_output_multiline("release_files", &release_files)?;
     macos::write_github_output("channel", channel.as_str())?;
     macos::write_github_output("platform", platform.as_str())?;
     println!("artifact  {}", artifact.display());

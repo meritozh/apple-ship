@@ -628,6 +628,18 @@ fn resolve_nsh(root: &Path, team_id: &str) -> Result<Config> {
     let entitlements = root.join("packaging/developer-id.entitlements");
     let entitlements = entitlements.is_file().then(|| rel(root, &entitlements));
 
+    let updater = nsh_json
+        .as_ref()
+        .and_then(|v| v.get("updater"))
+        .filter(|v| v.is_object());
+    let has_updater = updater.is_some();
+    let updater_github = updater
+        .and_then(|u| u.get("github"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     Ok(Config {
         kind: Kind::Nsh,
         team_id: team_id.to_string(),
@@ -643,6 +655,8 @@ fn resolve_nsh(root: &Path, team_id: &str) -> Result<Config> {
                 .filter(|c| c.version.is_some())
                 .map(|c| rel(root, &c.version_manifest)),
             entitlements,
+            has_updater,
+            updater_github,
         }),
         native: None,
     })
@@ -1047,6 +1061,20 @@ mod tests {
         let nsh = cfg.nsh.unwrap();
         assert_eq!(nsh.nsh_json.as_deref(), Some("nsh.json"));
         assert_eq!(nsh.cargo_toml.as_deref(), Some("Cargo.toml"));
+    }
+
+    #[test]
+    fn detects_nsh_updater_from_nsh_json() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            r#"{"name":"Biblio","id":"io.augite.biblio","version":"1.5.3","build":13,"updater":{"github":"meritozh/biblio"}}"#,
+        )
+        .unwrap();
+        let cfg = resolve_nsh(dir.path(), "N59353RP3W").unwrap();
+        let nsh = cfg.nsh.unwrap();
+        assert!(nsh.has_updater);
+        assert_eq!(nsh.updater_github.as_deref(), Some("meritozh/biblio"));
     }
 
     #[test]

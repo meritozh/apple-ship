@@ -260,6 +260,8 @@ mod tests {
                 nsh_json: Some("nsh.json".into()),
                 cargo_toml: Some("Cargo.toml".into()),
                 entitlements: None,
+                has_updater: false,
+                updater_github: None,
             }),
             native: None,
         };

@@ -275,6 +275,26 @@ pub fn write_github_output(key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn write_github_output_multiline(key: &str, values: &[String]) -> Result<()> {
+    let joined = values.join("\n");
+    println!("{key}={}", values.join(", "));
+    if let Some(path) = env_nonempty("GITHUB_OUTPUT") {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let mut delimiter = String::from("__APPLE_SHIP_EOF__");
+        while joined.contains(&delimiter) {
+            delimiter.push('_');
+        }
+        writeln!(file, "{key}<<{delimiter}")?;
+        writeln!(file, "{joined}")?;
+        writeln!(file, "{delimiter}")?;
+    }
+    Ok(())
+}
+
 pub fn run(cmd: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(cmd)
         .args(args)

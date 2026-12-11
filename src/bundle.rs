@@ -135,6 +135,27 @@ fn build_nsh_macos(root: &Path, nsh_out: &Path) -> Result<()> {
     Ok(())
 }
 
+const NSH_UPDATER_DIR: &str = "nsh-updater";
+
+/// Return the primary artifact plus any generated NSH updater release assets
+/// (`*.tar.gz`, `latest.json`, `latest.json.sig`) sitting in the sibling
+/// `nsh-updater/` directory.
+pub fn release_files_for(artifact: &Path) -> Vec<PathBuf> {
+    let mut files = vec![artifact.to_path_buf()];
+    if let Some(parent) = artifact.parent() {
+        let updater_dir = parent.join(NSH_UPDATER_DIR);
+        if let Ok(entries) = fs::read_dir(&updater_dir) {
+            let mut extra: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file())
+                .collect();
+            extra.sort();
+            files.extend(extra);
+        }
+    }
+    files
+}
+
 fn ship_nsh_developer_id(
     root: &Path,
     config: &Config,
@@ -145,6 +166,10 @@ fn ship_nsh_developer_id(
     let nsh = config.nsh()?;
     let out_dir = root.join("target/apple-ship");
     let nsh_out = out_dir.join("nsh-out");
+    let updater_dir = out_dir.join(NSH_UPDATER_DIR);
+    if updater_dir.exists() {
+        fs::remove_dir_all(&updater_dir)?;
+    }
     build_nsh_macos(root, &nsh_out)?;
 
     let app = find_ext_recursive(&nsh_out, "app")
@@ -169,7 +194,138 @@ fn ship_nsh_developer_id(
     codesign_path_with_keychain(&identity, &dmg, None, false, keychain)?;
     notarize_dmg(&dmg, &config.team_id, asc_key)?;
     staple(&dmg)?;
+
+    if nsh.has_updater {
+        prepare_nsh_updater_assets(root, config, nsh, &app, &nsh_out, &updater_dir)?;
+    }
+
     Ok(dmg)
+}
+
+/// Staple the notarized `.app`, re-archive it under the exact platform archive
+/// name(s) `nsh package` emitted, and run `nsh update-manifest` to write
+/// `latest.json` (and `latest.json.sig` when `NSH_UPDATER_KEY` is set).
+fn prepare_nsh_updater_assets(
+    root: &Path,
+    config: &Config,
+    nsh: &crate::config::NshConfig,
+    app: &Path,
+    nsh_out: &Path,
+    updater_dir: &Path,
+) -> Result<()> {
+    staple(app)?;
+    macos::run(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", &app.to_string_lossy()],
+    )
+    .context("verify signed macOS app bundle for nsh-updater")?;
+
+    fs::create_dir_all(updater_dir)?;
+
+    let mut archive_names = find_nsh_tar_gz_names(nsh_out);
+    if archive_names.is_empty() {
+        let safe_name: String = config
+            .product_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let arch = if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        archive_names.push(format!("{safe_name}-{}-macos-{arch}.tar.gz", config.version));
+    }
+
+    let app_parent = app
+        .parent()
+        .context("packaged .app has no parent directory")?;
+    let app_name = app
+        .file_name()
+        .context("packaged .app has no file name")?;
+
+    let mut archives = Vec::with_capacity(archive_names.len());
+    for (idx, name) in archive_names.iter().enumerate() {
+        let dest = updater_dir.join(name);
+        if idx == 0 {
+            let output = Command::new("tar")
+                .env("COPYFILE_DISABLE", "1")
+                .arg("-czf")
+                .arg(&dest)
+                .arg("-C")
+                .arg(app_parent)
+                .arg(app_name)
+                .output()
+                .context("run tar to create nsh-updater macOS archive")?;
+            if !output.status.success() {
+                bail!(
+                    "tar failed creating {}: {}",
+                    dest.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+        } else {
+            fs::copy(&archives[0], &dest)
+                .with_context(|| format!("copy update archive to {}", dest.display()))?;
+        }
+        archives.push(dest);
+    }
+
+    let tag = macos::env_nonempty("GITHUB_REF_NAME")
+        .filter(|s| s.starts_with('v'))
+        .unwrap_or_else(|| format!("v{}", config.version));
+
+    let mut temp_key: Option<PathBuf> = None;
+    let mut cmd = build_cmd("nsh");
+    cmd.arg("update-manifest");
+    for archive in &archives {
+        cmd.arg(archive);
+    }
+    cmd.arg("--entry").arg(root).arg("-o").arg(updater_dir);
+    if let Some(repo) = &nsh.updater_github {
+        cmd.arg("--base-url")
+            .arg(format!("https://github.com/{repo}/releases/download/{tag}"));
+    }
+    if let Some(key_material) = macos::env_nonempty("NSH_UPDATER_KEY") {
+        let tmp = std::env::var("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let key_path = tmp.join(format!("apple-ship-nsh-updater-{}.secret", std::process::id()));
+        fs::write(&key_path, key_material)?;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+        cmd.arg("--key").arg(&key_path);
+        temp_key = Some(key_path);
+    }
+
+    let status = cmd
+        .current_dir(root)
+        .status()
+        .context("nsh update-manifest")?;
+    if let Some(key_path) = temp_key {
+        let _ = fs::remove_file(key_path);
+    }
+    if !status.success() {
+        bail!("nsh update-manifest failed");
+    }
+
+    println!(
+        "updater   manifest and signed archive ready in {}",
+        updater_dir.display()
+    );
+    Ok(())
+}
+
+fn find_nsh_tar_gz_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|name| name.ends_with(".tar.gz"))
+        .collect();
+    names.sort();
+    names
 }
 
 fn ship_gpui_developer_id(
@@ -842,6 +998,7 @@ const BUILD_STRIPPED_ENVS: &[&str] = &[
     "APPLE_APP_SPECIFIC_PASSWORD",
     "APPLE_PASSWORD",
     "KEYCHAIN_PASSWORD",
+    "NSH_UPDATER_KEY",
 ];
 
 /// Prevent third-party build scripts (Cargo build.rs, proc-macros, npm/NSH, Xcode phases)

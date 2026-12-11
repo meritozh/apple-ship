@@ -166,6 +166,7 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          NSH_UPDATER_KEY: ${{ secrets.NSH_UPDATER_KEY }}
         run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}"
 
       - name: Upload artifact
@@ -179,6 +180,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') && env.PLATFORM == 'macos' && env.CHANNEL == 'developer-id'
         uses: softprops/action-gh-release@v3
         with:
-          files: ${{ steps.ship.outputs.artifact }}
+          files: ${{ steps.ship.outputs.release_files || steps.ship.outputs.artifact }}
           generate_release_notes: true
           fail_on_unmatched_files: true
