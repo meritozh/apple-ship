@@ -109,9 +109,14 @@ pub fn list(account_name: Option<&str>) -> Result<()> {
             } else {
                 "remote-only"
             };
+            let label = ac
+                .display_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ac.name);
             println!(
-                "  {:<26} id={:<12} serial={:<20} exp={:<26} [{in_vault}]",
-                ac.certificate_type.as_api_str(),
+                "  {:<28} id={:<12} serial={:<32} exp={:<26} [{in_vault}]  {label}",
+                ac.certificate_type_raw,
                 ac.id,
                 ac.serial_number,
                 ac.expiration_date.as_deref().unwrap_or("?")

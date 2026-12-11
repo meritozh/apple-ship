@@ -220,9 +220,17 @@ impl CertRole {
                 matches!(ty, AscCertificateType::MacInstallerDistribution)
             }
             Self::DeveloperIdApplication => {
-                matches!(ty, AscCertificateType::DeveloperIdApplication)
+                matches!(
+                    ty,
+                    AscCertificateType::DeveloperIdApplication
+                        | AscCertificateType::DeveloperIdApplicationG2
+                )
             }
-            Self::DeveloperIdInstaller => matches!(ty, AscCertificateType::DeveloperIdInstaller),
+            Self::DeveloperIdInstaller => matches!(
+                ty,
+                AscCertificateType::DeveloperIdInstaller
+                    | AscCertificateType::DeveloperIdInstallerG2
+            ),
             Self::Unknown => false,
         }
     }

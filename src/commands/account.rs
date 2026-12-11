@@ -47,6 +47,11 @@ pub fn add(opts: AddOptions) -> Result<()> {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => asc::key_id_from_filename(&key_path)?,
         };
+        if team.trim().eq_ignore_ascii_case(&key_id) {
+            bail!(
+                "--team ({team}) matches your API Key ID ({key_id}). Pass your 10-character Apple Developer Membership Team ID instead."
+            );
+        }
         let p8_pem = fs::read_to_string(&key_path)
             .with_context(|| format!("failed to read ASC API key {}", key_path.display()))?;
 

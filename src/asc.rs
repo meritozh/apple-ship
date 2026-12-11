@@ -30,7 +30,14 @@ pub enum AscCertificateType {
     MacAppDistribution,
     MacInstallerDistribution,
     DeveloperIdApplication,
+    #[serde(rename = "DEVELOPER_ID_APPLICATION_G2")]
+    DeveloperIdApplicationG2,
     DeveloperIdInstaller,
+    #[serde(rename = "DEVELOPER_ID_INSTALLER_G2")]
+    DeveloperIdInstallerG2,
+    DeveloperIdKext,
+    #[serde(rename = "DEVELOPER_ID_KEXT_G2")]
+    DeveloperIdKextG2,
     #[serde(other)]
     Unknown,
 }
@@ -46,7 +53,11 @@ impl AscCertificateType {
             Self::MacAppDistribution => "MAC_APP_DISTRIBUTION",
             Self::MacInstallerDistribution => "MAC_INSTALLER_DISTRIBUTION",
             Self::DeveloperIdApplication => "DEVELOPER_ID_APPLICATION",
+            Self::DeveloperIdApplicationG2 => "DEVELOPER_ID_APPLICATION_G2",
             Self::DeveloperIdInstaller => "DEVELOPER_ID_INSTALLER",
+            Self::DeveloperIdInstallerG2 => "DEVELOPER_ID_INSTALLER_G2",
+            Self::DeveloperIdKext => "DEVELOPER_ID_KEXT",
+            Self::DeveloperIdKextG2 => "DEVELOPER_ID_KEXT_G2",
             Self::Unknown => "UNKNOWN",
         }
     }
@@ -57,6 +68,7 @@ pub struct AscCertificate {
     pub id: String,
     pub name: String,
     pub certificate_type: AscCertificateType,
+    pub certificate_type_raw: String,
     pub display_name: Option<String>,
     pub serial_number: String,
     pub expiration_date: Option<String>,
@@ -564,6 +576,11 @@ fn parse_certificate(item: Value) -> Result<AscCertificate> {
     let attrs = item
         .get("attributes")
         .context("certificate missing attributes")?;
+    let certificate_type_raw = attrs
+        .get("certificateType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN")
+        .to_string();
     let cert_type: AscCertificateType = attrs
         .get("certificateType")
         .cloned()
@@ -578,6 +595,7 @@ fn parse_certificate(item: Value) -> Result<AscCertificate> {
             .unwrap_or_default()
             .to_string(),
         certificate_type: cert_type,
+        certificate_type_raw,
         display_name: attrs
             .get("displayName")
             .and_then(|v| v.as_str())
