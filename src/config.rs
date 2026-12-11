@@ -123,6 +123,8 @@ pub fn resolve_layout(cwd: &Path, explicit_dir: Option<&Path>) -> Result<RepoLay
         None => {
             if cwd_canon != repo_root && has_app_marker(&cwd_canon) {
                 cwd_canon
+            } else if !has_app_marker(&repo_root) {
+                workflow_configured_dir(&repo_root).unwrap_or_else(|| repo_root.clone())
             } else {
                 repo_root.clone()
             }
@@ -139,6 +141,29 @@ pub fn resolve_layout(cwd: &Path, explicit_dir: Option<&Path>) -> Result<RepoLay
         app_dir,
         app_rel,
     })
+}
+
+/// If the repo root itself is not an app, inspect generated shipping workflows
+/// for a unique configured `dir:` so commands like `release`, `deploy`, `ship`,
+/// and `profile sync` work from the repo root without repeating `--dir`.
+fn workflow_configured_dir(repo_root: &Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    for wf in [WORKFLOW_FILE, IOS_WORKFLOW_FILE] {
+        let path = repo_root.join(wf);
+        if let Some(rel) = crate::workflow::read_dir(&path) {
+            let candidate = repo_root.join(&rel);
+            if let Ok(canon) = candidate.canonicalize() {
+                if canon.is_dir() && canon.starts_with(repo_root) && !dirs.contains(&canon) {
+                    dirs.push(canon);
+                }
+            }
+        }
+    }
+    if dirs.len() == 1 {
+        dirs.into_iter().next()
+    } else {
+        None
+    }
 }
 
 fn has_app_marker(dir: &Path) -> bool {
@@ -233,5 +258,36 @@ mod tests {
         assert_eq!(layout.repo_root, root);
         assert_eq!(layout.app_dir, root);
         assert_eq!(layout.app_rel, None);
+    }
+
+    #[test]
+    fn resolves_subdir_from_workflow_dir_when_run_at_repo_root() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let browser = root.join("browser");
+        fs::create_dir(&browser).unwrap();
+        fs::write(
+            browser.join("nsh.json"),
+            r#"{"name":"Browser","id":"dev.test.browser"}"#,
+        )
+        .unwrap();
+        let wf_dir = root.join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(
+            wf_dir.join("macos-ship.yml"),
+            "jobs:
+  ship:
+    with:
+      kind: nsh
+      dir: browser
+",
+        )
+        .unwrap();
+
+        let from_root = resolve_layout(&root, None).unwrap();
+        assert_eq!(from_root.repo_root, root);
+        assert_eq!(from_root.app_dir, browser);
+        assert_eq!(from_root.app_rel.as_deref(), Some("browser"));
     }
 }
