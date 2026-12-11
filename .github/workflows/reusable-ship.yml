@@ -71,11 +71,11 @@ jobs:
         if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'nsh'
         env:
           INPUT_NSH_VERSION: ${{ inputs.nsh-version }}
-          APP_DIR: ${{ inputs.dir }}
+          APPLE_SHIP_DIR: ${{ inputs.dir }}
         run: |
           NSH_VER="$INPUT_NSH_VERSION"
           if [ -z "$NSH_VER" ]; then
-            NSH_VER="$(apple-ship nsh-version --dir "$APP_DIR")"
+            NSH_VER="$(apple-ship nsh-version)"
           fi
           if [ -n "$NSH_VER" ] && [ "$NSH_VER" != "latest" ]; then
             case "$NSH_VER" in
@@ -91,7 +91,9 @@ jobs:
 
       - name: Warm Rust build cache
         if: steps.rust-cache.outputs.cache-hit != 'true'
-        run: apple-ship warm-cache --kind "${{ inputs.kind }}" --dir "${{ inputs.dir }}"
+        env:
+          APPLE_SHIP_DIR: ${{ inputs.dir }}
+        run: apple-ship warm-cache --kind "${{ inputs.kind }}"
 
   ship:
     name: Ship ${{ inputs.platform }}
@@ -101,7 +103,7 @@ jobs:
     env:
       PLATFORM: ${{ inputs.platform }}
       CHANNEL: ${{ inputs.channel }}
-      APP_DIR: ${{ inputs.dir }}
+      APPLE_SHIP_DIR: ${{ inputs.dir }}
     steps:
       - uses: actions/checkout@v7
 
@@ -133,7 +135,7 @@ jobs:
         run: |
           NSH_VER="$INPUT_NSH_VERSION"
           if [ -z "$NSH_VER" ]; then
-            NSH_VER="$(apple-ship nsh-version --dir "$APP_DIR")"
+            NSH_VER="$(apple-ship nsh-version)"
           fi
           if [ -n "$NSH_VER" ] && [ "$NSH_VER" != "latest" ]; then
             case "$NSH_VER" in
@@ -164,7 +166,7 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}" --dir "$APP_DIR"
+        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

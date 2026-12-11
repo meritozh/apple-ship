@@ -13,7 +13,11 @@ use crate::policy::{Channel, Kind, Platform};
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let global_account = cli.account;
-    let global_dir = cli.dir;
+    let global_dir = cli
+        .dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     match cli.command {
         Commands::Account { command } => match command {
             AccountCommands::Add {
@@ -184,8 +188,8 @@ struct Cli {
     #[arg(long, global = true, env = "APPLE_SHIP_ACCOUNT")]
     account: Option<String>,
     /// Subdirectory containing the app inside the git repository (auto-detected if run inside it)
-    #[arg(long, global = true)]
-    dir: Option<PathBuf>,
+    #[arg(long, global = true, env = "APPLE_SHIP_DIR")]
+    dir: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -450,4 +454,15 @@ enum ProfileCommands {
         #[arg(long)]
         create_cert: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_empty_dir_flag() {
+        let cli = Cli::try_parse_from(["apple-ship", "nsh-version", "--dir", ""]).unwrap();
+        assert_eq!(cli.dir.as_deref(), Some(""));
+    }
 }
