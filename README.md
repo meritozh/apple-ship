@@ -1,86 +1,52 @@
 <p align="center">
-  <img src="assets/logo.svg" width="96" height="96" alt="apple-ship logo" />
+  <img src="assets/logo.png" alt="apple-ship" width="720" />
 </p>
-
-<h1 align="center">apple-ship</h1>
 
 <p align="center">
-  Minimal CLI to manage Apple signing assets, deploy locally, and ship macOS &amp; iOS apps (GPUI, NSH, native Xcode) via GitHub Actions.
+  Minimal CLI to sign, deploy, and ship macOS &amp; iOS apps (GPUI, NSH, native Xcode) — locally or via GitHub Actions.
 </p>
 
----
-
-All signing assets (`.p8` API key, `.p12` certs + passwords, provisioning profiles) live in your own **private Git Vault repo**. Nothing is written to macOS `login.keychain` — signing always runs in a disposable temporary keychain.
+All signing assets (API key, certificates, provisioning profiles) live in your own **private Git Vault** and are loaded into a disposable temporary keychain, never touching macOS `login.keychain`.
 
 ## Install
 
 ```bash
 cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
-
-# Optional: zsh completions
-apple-ship completions zsh > ~/.zfunc/_apple-ship
 ```
 
-## Quick Start
+## Usage
 
-### 1. Connect your Apple account & private Git Vault (once)
+### 1. Connect your Apple account & Vault (once)
 
 ```bash
-# First time (initializes an empty private Git repo; Team ID is auto-detected)
+# First time: initialize an empty private Git repo as your vault
 apple-ship account add personal \
   --vault git@github.com:you/apple-ship-vault.git \
   --issuer <ISSUER_UUID> \
   --key ~/Downloads/AuthKey_XXXXXXXXXX.p8
 
-# On any other Mac (restores everything automatically)
+# On another Mac: restore automatically from the vault
 apple-ship account add personal --vault git@github.com:you/apple-ship-vault.git
 ```
 
-### 2. Sync certificates, devices & profiles
+> Have an existing `.p12` certificate (e.g. Developer ID)? Import it once with `apple-ship cert import <path/to/cert.p12>`.
+
+### 2. Develop, deploy & ship locally
+
+Run inside your app repo (certs, devices, and profiles are synced automatically):
 
 ```bash
-apple-ship cert import ~/path/to/existing.p12   # import existing .p12 (e.g. Developer ID)
-apple-ship cert sync --type all                 # issue any missing certs into the vault
-apple-ship device add                           # auto-register connected physical iOS devices
-apple-ship profile sync --platform ios --channel app-store
+apple-ship dev                                              # run with hot reload
+apple-ship deploy                                           # build, sign & run on connected iOS device (--platform macos for Mac)
+apple-ship ship --platform macos --channel developer-id     # build, sign & package locally
+apple-ship ship --platform ios --channel app-store --upload # build, sign & upload to TestFlight / App Store
 ```
 
-### 3. Develop, deploy & ship locally
-
-Run inside any app repo (pass `--dir <subdir>` or `cd` into a subdirectory for monorepos):
+### 3. Ship via GitHub Actions
 
 ```bash
-apple-ship dev                                  # NSH hot reload (macOS signed via vault; --platform ios for simulator)
-apple-ship deploy                               # build, sign, install & launch on connected iOS device (--platform macos for Mac)
-apple-ship ship --platform macos --channel developer-id
-apple-ship ship --platform ios --channel app-store --upload
+apple-ship setup --platform macos --channel developer-id    # configure vault deploy key, secrets & CI workflow
+apple-ship release patch                                    # bump version, tag & push to trigger CI
 ```
 
-### 4. Configure GitHub Actions CI & release
-
-```bash
-# Syncs vault assets, registers a read-only vault deploy key, writes 2 secrets, and generates workflow
-apple-ship setup --platform macos --channel developer-id --clean
-apple-ship setup --platform ios --channel app-store
-
-# Bump version, commit, tag, and push to trigger CI
-apple-ship release patch
-```
-
-## Optional `apple-ship.toml`
-
-Simple apps need no config file. For apps with pre-build scripts, App Extensions, or restricted capabilities, add `apple-ship.toml` in the app directory:
-
-```toml
-[hooks]
-pre_build = ["./scripts/fetch-core.sh", "./scripts/build-extensions.sh"]
-
-[capabilities]
-app_groups = ["group.com.example.app"]
-network_extension = true
-
-[[extensions]]
-bundle_id = "com.example.app.PacketTunnel"
-name = "Example Tunnel"
-info_plists = ["apple/PacketTunnel/Info-iOS.plist", "apple/PacketTunnel/Info-macOS.plist"]
-```
+Run `apple-ship --help` for full commands (`account`, `cert`, `device`, `profile`, `refresh`, `completions`, etc.) and options.
