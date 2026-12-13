@@ -79,6 +79,7 @@ pub fn run() -> Result<()> {
                 kind,
                 install,
                 create_cert,
+                force,
             } => profile::sync(profile::SyncOptions {
                 account: global_account,
                 dir: global_dir,
@@ -89,6 +90,7 @@ pub fn run() -> Result<()> {
                 kind,
                 install,
                 create_cert,
+                force,
             }),
         },
         Commands::Dev {
@@ -478,6 +480,9 @@ enum ProfileCommands {
         /// Explicitly allow creating a new Developer ID certificate if needed
         #[arg(long)]
         create_cert: bool,
+        /// Force regenerating provisioning profile(s) even if an active one already exists
+        #[arg(long)]
+        force: bool,
     },
 }
 

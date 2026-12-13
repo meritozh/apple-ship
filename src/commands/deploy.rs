@@ -68,6 +68,7 @@ pub fn run(opts: DeployOptions) -> Result<()> {
                 &cfg,
                 &project_manifest,
                 false,
+                false,
             )?;
 
             // 4. Import signing cert into a disposable temp keychain (never modifies login.keychain).
@@ -119,6 +120,7 @@ pub fn run(opts: DeployOptions) -> Result<()> {
                     Channel::Development,
                     &cfg,
                     &project_manifest,
+                    false,
                     false,
                 )?
             } else {
