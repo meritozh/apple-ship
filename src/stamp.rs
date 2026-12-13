@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
@@ -33,13 +34,7 @@ fn stamp_nsh(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     if let Some(rel) = &nsh.cargo_toml {
         let cargo = root.join(rel);
         if cargo.is_file() {
-            let text = fs::read_to_string(&cargo)
-                .with_context(|| format!("missing Cargo.toml at {}", cargo.display()))?;
-            let updated = set_cargo_version(&text, &config.version)?;
-            if updated != text {
-                fs::write(&cargo, updated)?;
-                changed.push(cargo);
-            }
+            stamp_cargo_toml(&cargo, &config.version, &mut changed)?;
         }
     }
     if let Some(rel) = &nsh.nsh_json {
@@ -76,13 +71,7 @@ fn stamp_gpui(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     let gpui = config.gpui()?;
     let mut changed = Vec::new();
     let cargo = root.join(&gpui.cargo_toml);
-    let text = fs::read_to_string(&cargo)
-        .with_context(|| format!("missing Cargo.toml at {}", cargo.display()))?;
-    let updated = set_cargo_version(&text, &config.version)?;
-    if updated != text {
-        fs::write(&cargo, updated)?;
-        changed.push(cargo);
-    }
+    stamp_cargo_toml(&cargo, &config.version, &mut changed)?;
     if let Some(info_plist) = &gpui.info_plist {
         let plist_path = root.join(info_plist);
         if plist_path.is_file() {
@@ -91,6 +80,151 @@ fn stamp_gpui(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(changed)
+}
+
+fn stamp_cargo_toml(cargo: &Path, version: &str, changed: &mut Vec<PathBuf>) -> Result<()> {
+    let text = fs::read_to_string(cargo)
+        .with_context(|| format!("missing Cargo.toml at {}", cargo.display()))?;
+    let updated = set_cargo_version(&text, version)?;
+    if updated != text {
+        fs::write(cargo, updated)?;
+        let cargo_buf = cargo.to_path_buf();
+        if !changed.contains(&cargo_buf) {
+            changed.push(cargo_buf);
+        }
+        if let Some(lock) = sync_cargo_lock(cargo)? {
+            if !changed.contains(&lock) {
+                changed.push(lock);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn manifest_dir(cargo_toml: &Path) -> &Path {
+    cargo_toml
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn has_ancestor_cargo_lock(start_dir: &Path) -> bool {
+    let start = start_dir
+        .canonicalize()
+        .unwrap_or_else(|_| start_dir.to_path_buf());
+    start
+        .ancestors()
+        .any(|dir| dir.join("Cargo.toml").is_file() && dir.join("Cargo.lock").is_file())
+}
+
+fn find_cargo_lock(cargo_toml: &Path) -> Result<Option<PathBuf>> {
+    let manifest_path = cargo_toml
+        .canonicalize()
+        .unwrap_or_else(|_| cargo_toml.to_path_buf());
+    let dir = manifest_dir(&manifest_path);
+
+    let locate_res = Command::new("cargo")
+        .args([
+            "locate-project",
+            "--workspace",
+            "--message-format",
+            "plain",
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .current_dir(dir)
+        .output();
+
+    match locate_res {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let trimmed = stdout.trim();
+            if !trimmed.is_empty() {
+                let ws_manifest = PathBuf::from(trimmed);
+                let lock = ws_manifest.parent().map(|p| p.join("Cargo.lock"));
+                return Ok(lock
+                    .filter(|p| p.is_file())
+                    .map(|p| p.canonicalize().unwrap_or(p)));
+            }
+        }
+        Ok(output) => {
+            if has_ancestor_cargo_lock(dir) {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                bail!(
+                    "failed to locate Cargo workspace for {}: {}",
+                    cargo_toml.display(),
+                    stderr
+                );
+            }
+            return Ok(None);
+        }
+        Err(err) => {
+            if has_ancestor_cargo_lock(dir) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to spawn `cargo locate-project` for {}",
+                        cargo_toml.display()
+                    )
+                });
+            }
+            return Ok(None);
+        }
+    }
+
+    if has_ancestor_cargo_lock(dir) {
+        bail!(
+            "`cargo locate-project` returned empty output for {}",
+            cargo_toml.display()
+        );
+    }
+    Ok(None)
+}
+
+fn run_cargo_update_workspace(cargo_toml: &Path, offline: bool) -> Result<std::process::Output> {
+    let dir = manifest_dir(cargo_toml);
+    let mut cmd = Command::new("cargo");
+    cmd.args(["update", "--workspace"]);
+    if offline {
+        cmd.arg("--offline");
+    }
+    cmd.arg("--manifest-path").arg(cargo_toml);
+    cmd.current_dir(dir);
+    cmd.output().with_context(|| {
+        format!(
+            "failed to run `cargo update --workspace` for {}",
+            cargo_toml.display()
+        )
+    })
+}
+
+fn sync_cargo_lock(cargo_toml: &Path) -> Result<Option<PathBuf>> {
+    let manifest_path = cargo_toml
+        .canonicalize()
+        .unwrap_or_else(|_| cargo_toml.to_path_buf());
+    let Some(lock_path) = find_cargo_lock(&manifest_path)? else {
+        return Ok(None);
+    };
+    let before = fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+
+    let mut output = run_cargo_update_workspace(&manifest_path, true)?;
+    if !output.status.success() {
+        output = run_cargo_update_workspace(&manifest_path, false)?;
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!(
+            "failed to update {} via `cargo update --workspace`: {}",
+            lock_path.display(),
+            detail
+        );
+    }
+
+    let after = fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    Ok((after != before).then_some(lock_path))
 }
 
 fn stamp_native(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
@@ -216,6 +350,33 @@ mod tests {
         assert!(out.contains("CURRENT_PROJECT_VERSION: \"5\""));
     }
 
+    fn generate_lockfile(dir: &Path) {
+        let output = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cargo generate-lockfile failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn lockfile_package_version(lock_path: &Path, package_name: &str) -> String {
+        let text = fs::read_to_string(lock_path).unwrap();
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        doc["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str() == Some(package_name))
+            .unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
     fn stamp_gpui_works_without_info_plist() {
         let dir = tempdir().unwrap();
@@ -244,6 +405,7 @@ mod tests {
         };
         let changed = stamp(dir.path(), &cfg).unwrap();
         assert_eq!(changed, vec![dir.path().join("Cargo.toml")]);
+        assert!(!dir.path().join("Cargo.lock").exists());
         let updated = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
         assert!(updated.contains("version = \"0.2.0\""));
     }
@@ -280,6 +442,7 @@ mod tests {
         };
         let changed = stamp(dir.path(), &cfg).unwrap();
         assert_eq!(changed.len(), 2);
+        assert!(!dir.path().join("Cargo.lock").exists());
         let cargo = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
         assert!(cargo.contains("version = \"0.2.0\""));
         let json: serde_json::Value =
@@ -287,5 +450,202 @@ mod tests {
                 .unwrap();
         assert_eq!(json["version"], "0.2.0");
         assert_eq!(json["build"], 2);
+    }
+
+    #[test]
+    fn stamp_gpui_updates_cargo_lock() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        generate_lockfile(&root);
+        assert_eq!(
+            lockfile_package_version(&root.join("Cargo.lock"), "demo"),
+            "0.1.0"
+        );
+
+        let cfg = Config {
+            kind: Kind::Gpui,
+            team_id: String::new(),
+            bundle_id: "com.demo.app".into(),
+            product_name: "demo".into(),
+            version: "0.2.0".into(),
+            build: 1,
+            gpui: Some(GpuiConfig {
+                bin: "demo".into(),
+                package: None,
+                cargo_toml: "Cargo.toml".into(),
+                info_plist: None,
+                icon: None,
+                entitlements: None,
+            }),
+            nsh: None,
+            native: None,
+        };
+        let changed = stamp(&root, &cfg).unwrap();
+        assert!(changed.contains(&root.join("Cargo.toml")));
+        assert!(changed.contains(&root.join("Cargo.lock")));
+        assert_eq!(
+            lockfile_package_version(&root.join("Cargo.lock"), "demo"),
+            "0.2.0"
+        );
+    }
+
+    #[test]
+    fn stamp_workspace_updates_all_inherited_members_in_cargo_lock() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        fs::create_dir_all(root.join("crates/app/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\nresolver = \"2\"\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"demo-core\"\nversion.workspace = true\nedition.workspace = true\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/core/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(
+            root.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"demo-app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/app/src/main.rs"),
+            "fn main() { demo_core::ok(); }\n",
+        )
+        .unwrap();
+        generate_lockfile(&root);
+
+        let cfg = Config {
+            kind: Kind::Gpui,
+            team_id: String::new(),
+            bundle_id: "com.demo.app".into(),
+            product_name: "demo-app".into(),
+            version: "0.2.0".into(),
+            build: 1,
+            gpui: Some(GpuiConfig {
+                bin: "demo-app".into(),
+                package: Some("demo-app".into()),
+                cargo_toml: "Cargo.toml".into(),
+                info_plist: None,
+                icon: None,
+                entitlements: None,
+            }),
+            nsh: None,
+            native: None,
+        };
+        let changed = stamp(&root, &cfg).unwrap();
+        assert!(changed.contains(&root.join("Cargo.toml")));
+        assert!(changed.contains(&root.join("Cargo.lock")));
+        assert_eq!(
+            lockfile_package_version(&root.join("Cargo.lock"), "demo-core"),
+            "0.2.0"
+        );
+        assert_eq!(
+            lockfile_package_version(&root.join("Cargo.lock"), "demo-app"),
+            "0.2.0"
+        );
+    }
+
+    #[test]
+    fn stamp_workspace_member_updates_ancestor_cargo_lock() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let app_dir = root.join("crates/app");
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(app_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        generate_lockfile(&root);
+
+        let cfg = Config {
+            kind: Kind::Gpui,
+            team_id: String::new(),
+            bundle_id: "com.demo.app".into(),
+            product_name: "demo-app".into(),
+            version: "0.2.0".into(),
+            build: 1,
+            gpui: Some(GpuiConfig {
+                bin: "demo-app".into(),
+                package: None,
+                cargo_toml: "Cargo.toml".into(),
+                info_plist: None,
+                icon: None,
+                entitlements: None,
+            }),
+            nsh: None,
+            native: None,
+        };
+        let changed = stamp(&app_dir, &cfg).unwrap();
+        assert!(changed.contains(&app_dir.join("Cargo.toml")));
+        assert!(changed.contains(&root.join("Cargo.lock")));
+        assert!(!app_dir.join("Cargo.lock").exists());
+        assert_eq!(
+            lockfile_package_version(&root.join("Cargo.lock"), "demo-app"),
+            "0.2.0"
+        );
+    }
+
+    #[test]
+    fn stamp_nsh_updates_subdir_cargo_lock() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rust_dir = root.join("rust");
+        fs::create_dir_all(rust_dir.join("src")).unwrap();
+        fs::write(
+            rust_dir.join("Cargo.toml"),
+            "[package]\nname = \"my-nsh\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(rust_dir.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+        fs::write(
+            root.join("nsh.json"),
+            "{\"name\":\"MyNsh\",\"id\":\"com.example.nsh\",\"rust\":\"rust\",\"version\":\"0.1.0\",\"build\":1}\n",
+        )
+        .unwrap();
+        generate_lockfile(&rust_dir);
+
+        let cfg = Config {
+            kind: Kind::Nsh,
+            team_id: String::new(),
+            bundle_id: "com.example.nsh".into(),
+            product_name: "MyNsh".into(),
+            version: "0.2.0".into(),
+            build: 2,
+            gpui: None,
+            nsh: Some(NshConfig {
+                nsh_json: Some("nsh.json".into()),
+                cargo_toml: Some("rust/Cargo.toml".into()),
+                entitlements: None,
+                has_updater: false,
+                updater_github: None,
+            }),
+            native: None,
+        };
+        let changed = stamp(&root, &cfg).unwrap();
+        assert!(changed.contains(&rust_dir.join("Cargo.toml")));
+        assert!(changed.contains(&rust_dir.join("Cargo.lock")));
+        assert!(changed.contains(&root.join("nsh.json")));
+        assert_eq!(
+            lockfile_package_version(&rust_dir.join("Cargo.lock"), "my-nsh"),
+            "0.2.0"
+        );
     }
 }
