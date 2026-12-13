@@ -11,6 +11,7 @@ mod github;
 mod macos;
 mod manifest;
 mod policy;
+mod profile;
 mod stamp;
 mod vault;
 mod version;

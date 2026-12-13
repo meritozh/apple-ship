@@ -18,6 +18,33 @@ pub struct ProjectManifest {
     pub capabilities: CapabilitiesConfig,
     #[serde(default)]
     pub extensions: Vec<ExtensionConfig>,
+    #[serde(skip)]
+    toml_capabilities: CapabilitiesConfig,
+    #[serde(skip)]
+    has_nsh_inferred: bool,
+    #[serde(skip)]
+    nsh_macos: NshPlatformCapabilities,
+    #[serde(skip)]
+    nsh_ios: NshPlatformCapabilities,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NshPlatformCapabilities {
+    main: CapabilitiesConfig,
+    extensions: Vec<NshExtensionCapabilities>,
+}
+
+impl NshPlatformCapabilities {
+    fn is_empty(&self) -> bool {
+        self.main.is_empty() && self.extensions.iter().all(|e| e.capabilities.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NshExtensionCapabilities {
+    bundle_id: Option<String>,
+    path: Option<String>,
+    capabilities: CapabilitiesConfig,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,8 +83,43 @@ impl CapabilitiesConfig {
         self.app_groups.is_empty() && !self.network_extension && self.extra.is_empty()
     }
 
+    /// Return the App Group identifiers that must be granted by a provisioning profile on `platform`.
+    ///
+    /// On macOS, `$(TeamIdentifierPrefix)...` / `<TEAMID>....` groups are unprovisioned team-scoped
+    /// containers and do not appear in `.provisionprofile`; only `group.*` identifiers are
+    /// provisioned via App Store Connect / Developer Portal.
+    pub fn required_profile_app_groups(&self, platform: Platform) -> Vec<&str> {
+        self.app_groups
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .filter(|s| match platform {
+                Platform::Ios => true,
+                Platform::MacOs => s.starts_with("group."),
+            })
+            .collect()
+    }
+
+    /// True if `CapabilitiesConfig` declares entitlements on `platform` that can be verified inside
+    /// a provisioning profile's `Entitlements` dictionary.
+    pub fn has_verifiable_entitlements(&self, platform: Platform) -> bool {
+        !self.required_profile_app_groups(platform).is_empty() || self.network_extension
+    }
+
     /// Return the deduplicated list of App Store Connect `capabilityType` strings to enable.
+    #[allow(dead_code)]
     pub fn asc_capability_types(&self) -> Vec<String> {
+        self.asc_capability_types_with_app_groups(!self.app_groups.is_empty())
+    }
+
+    /// Return the deduplicated list of App Store Connect `capabilityType` strings to enable for `platform`.
+    pub fn asc_capability_types_for(&self, platform: Platform) -> Vec<String> {
+        self.asc_capability_types_with_app_groups(
+            !self.required_profile_app_groups(platform).is_empty(),
+        )
+    }
+
+    fn asc_capability_types_with_app_groups(&self, include_app_groups: bool) -> Vec<String> {
         let mut out = Vec::new();
         let mut push_unique = |s: &str| {
             let trimmed = s.trim();
@@ -65,7 +127,7 @@ impl CapabilitiesConfig {
                 out.push(trimmed.to_string());
             }
         };
-        if !self.app_groups.is_empty() {
+        if include_app_groups {
             push_unique("APP_GROUPS");
         }
         if self.network_extension {
@@ -108,8 +170,22 @@ impl ProjectManifest {
             ProjectManifest::default()
         };
 
-        if let Some(inferred) = infer_capabilities_from_nsh_json(app_dir) {
-            manifest.capabilities.merge_from(&inferred);
+        manifest.toml_capabilities = manifest.capabilities.clone();
+
+        if let Some((macos_caps, ios_caps)) = infer_nsh_platform_capabilities(app_dir) {
+            if !macos_caps.is_empty() || !ios_caps.is_empty() {
+                manifest.has_nsh_inferred = true;
+                manifest.capabilities.merge_from(&macos_caps.main);
+                for ext in &macos_caps.extensions {
+                    manifest.capabilities.merge_from(&ext.capabilities);
+                }
+                manifest.capabilities.merge_from(&ios_caps.main);
+                for ext in &ios_caps.extensions {
+                    manifest.capabilities.merge_from(&ext.capabilities);
+                }
+                manifest.nsh_macos = macos_caps;
+                manifest.nsh_ios = ios_caps;
+            }
         }
         Ok(manifest)
     }
@@ -130,10 +206,66 @@ impl ProjectManifest {
         !self.capabilities.is_empty() || !self.extensions.is_empty()
     }
 
-    pub fn capabilities_for_extension(&self, ext: &ExtensionConfig) -> CapabilitiesConfig {
-        ext.capabilities
-            .clone()
-            .unwrap_or_else(|| self.capabilities.clone())
+    fn nsh_platform(&self, platform: Platform) -> &NshPlatformCapabilities {
+        match platform {
+            Platform::MacOs => &self.nsh_macos,
+            Platform::Ios => &self.nsh_ios,
+        }
+    }
+
+    pub fn capabilities_for_main(&self, platform: Platform) -> CapabilitiesConfig {
+        if !self.has_nsh_inferred {
+            return self.capabilities.clone();
+        }
+        let mut caps = self.toml_capabilities.clone();
+        caps.merge_from(&self.nsh_platform(platform).main);
+        caps
+    }
+
+    pub fn capabilities_for_extension_on(
+        &self,
+        ext: &ExtensionConfig,
+        platform: Platform,
+    ) -> CapabilitiesConfig {
+        if let Some(explicit) = &ext.capabilities {
+            return explicit.clone();
+        }
+        if !self.has_nsh_inferred {
+            return self.capabilities.clone();
+        }
+
+        let mut caps = self.toml_capabilities.clone();
+        let nsh_plat = self.nsh_platform(platform);
+        if !nsh_plat.extensions.is_empty() {
+            let ext_suffix = ext.bundle_id.rsplit('.').next();
+            let mut matched_any = false;
+            for nsh_ext in &nsh_plat.extensions {
+                let id_match = nsh_ext.bundle_id.as_deref() == Some(ext.bundle_id.as_str());
+                let stem_match = nsh_ext
+                    .path
+                    .as_deref()
+                    .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+                    .is_some_and(|stem| {
+                        ext.name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(stem))
+                            || ext_suffix.is_some_and(|seg| seg.eq_ignore_ascii_case(stem))
+                    });
+                let single_pair = nsh_plat.extensions.len() == 1 && self.extensions.len() == 1;
+                if id_match || stem_match || single_pair {
+                    caps.merge_from(&nsh_ext.capabilities);
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                for nsh_ext in &nsh_plat.extensions {
+                    caps.merge_from(&nsh_ext.capabilities);
+                }
+            }
+        } else {
+            caps.merge_from(&nsh_plat.main);
+        }
+        caps
     }
 
     pub fn run_pre_build(
@@ -169,28 +301,79 @@ impl ProjectManifest {
     }
 }
 
-fn infer_capabilities_from_nsh_json(app_dir: &Path) -> Option<CapabilitiesConfig> {
+fn infer_nsh_platform_capabilities(
+    app_dir: &Path,
+) -> Option<(NshPlatformCapabilities, NshPlatformCapabilities)> {
     let text = fs::read_to_string(app_dir.join("nsh.json")).ok()?;
     let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut caps = CapabilitiesConfig::default();
+    let macos = parse_nsh_section_capabilities(app_dir, val.get("macos"));
+    let ios = parse_nsh_section_capabilities(app_dir, val.get("ios"));
+    Some((macos, ios))
+}
 
-    for section in ["macos", "ios"] {
-        if let Some(ent) = val.get(section).and_then(|s| s.get("entitlements")) {
-            collect_entitlements(ent, &mut caps);
+fn parse_nsh_section_capabilities(
+    app_dir: &Path,
+    section: Option<&serde_json::Value>,
+) -> NshPlatformCapabilities {
+    let mut out = NshPlatformCapabilities::default();
+    let Some(section) = section else {
+        return out;
+    };
+    if let Some(ent) = section.get("entitlements") {
+        collect_entitlements(ent, &mut out.main);
+    }
+    if let Some(exts) = section.get("extensions").and_then(|e| e.as_array()) {
+        for ext in exts {
+            let mut ext_caps = CapabilitiesConfig::default();
+            if let Some(ent) = ext.get("entitlements") {
+                collect_entitlements(ent, &mut ext_caps);
+            }
+            let path = ext
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let bundle_id = ["id", "bundleId", "bundle_id"]
+                .iter()
+                .find_map(|k| ext.get(*k).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    path.as_deref()
+                        .and_then(|rel| read_appex_bundle_id(&app_dir.join(rel)))
+                });
+            out.extensions.push(NshExtensionCapabilities {
+                bundle_id,
+                path,
+                capabilities: ext_caps,
+            });
         }
-        if let Some(exts) = val
-            .get(section)
-            .and_then(|s| s.get("extensions"))
-            .and_then(|e| e.as_array())
-        {
-            for ext in exts {
-                if let Some(ent) = ext.get("entitlements") {
-                    collect_entitlements(ent, &mut caps);
+    }
+    out
+}
+
+fn read_appex_bundle_id(appex_dir: &Path) -> Option<String> {
+    for candidate in [
+        appex_dir.join("Info.plist"),
+        appex_dir.join("Contents/Info.plist"),
+    ] {
+        if candidate.is_file() {
+            if let Ok(val) = plist::Value::from_file(&candidate) {
+                if let Some(bid) = val
+                    .as_dictionary()
+                    .and_then(|d| d.get("CFBundleIdentifier"))
+                    .and_then(|v| v.as_string())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(bid.to_string());
                 }
             }
         }
     }
-    (!caps.is_empty()).then_some(caps)
+    None
 }
 
 fn collect_entitlements(ent: &serde_json::Value, caps: &mut CapabilitiesConfig) {
@@ -293,5 +476,150 @@ info_plists = ["apple/PacketTunnel/Info-iOS.plist"]
             .unwrap();
         let out = fs::read_to_string(dir.path().join("hook.out")).unwrap();
         assert_eq!(out.trim(), "ios:development");
+    }
+
+    #[test]
+    fn resolves_platform_and_extension_capabilities_without_cross_leak() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"
+[[extensions]]
+bundle_id = "io.augite.stranger.PacketTunnel"
+name = "Stranger Tunnel"
+
+[[extensions]]
+bundle_id = "io.augite.stranger.Share"
+name = "Share"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            r#"{
+  "name": "Stranger",
+  "id": "io.augite.stranger",
+  "macos": {
+    "entitlements": {
+      "com.apple.security.application-groups": ["$(TeamIdentifierPrefix)io.augite.stranger"]
+    }
+  },
+  "ios": {
+    "entitlements": {
+      "com.apple.security.application-groups": ["group.io.augite.stranger"]
+    },
+    "extensions": [
+      {
+        "path": "apple/ios-iphoneos/PacketTunnel.appex",
+        "entitlements": {
+          "com.apple.security.application-groups": ["group.io.augite.stranger"],
+          "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"]
+        }
+      },
+      {
+        "path": "apple/ios-iphoneos/Share.appex",
+        "entitlements": {}
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        let m = ProjectManifest::load(dir.path()).unwrap();
+
+        let mac_main = m.capabilities_for_main(Platform::MacOs);
+        assert_eq!(
+            mac_main.app_groups,
+            vec!["$(TeamIdentifierPrefix)io.augite.stranger"]
+        );
+        assert!(!mac_main.network_extension);
+        assert!(mac_main
+            .required_profile_app_groups(Platform::MacOs)
+            .is_empty());
+        assert!(!mac_main.has_verifiable_entitlements(Platform::MacOs));
+        assert!(mac_main
+            .asc_capability_types_for(Platform::MacOs)
+            .is_empty());
+
+        let ios_main = m.capabilities_for_main(Platform::Ios);
+        assert_eq!(ios_main.app_groups, vec!["group.io.augite.stranger"]);
+        assert!(!ios_main.network_extension);
+        assert_eq!(
+            ios_main.asc_capability_types_for(Platform::Ios),
+            vec!["APP_GROUPS"]
+        );
+
+        let ios_tunnel = m.capabilities_for_extension_on(&m.extensions[0], Platform::Ios);
+        assert_eq!(ios_tunnel.app_groups, vec!["group.io.augite.stranger"]);
+        assert!(ios_tunnel.network_extension);
+
+        let ios_share = m.capabilities_for_extension_on(&m.extensions[1], Platform::Ios);
+        assert!(ios_share.is_empty());
+        assert!(!ios_share.has_verifiable_entitlements(Platform::Ios));
+    }
+
+    #[test]
+    fn matches_nsh_extension_by_appex_info_plist_bundle_id() {
+        let dir = tempdir().unwrap();
+        let appex_dir = dir.path().join("apple/CustomDir.appex");
+        fs::create_dir_all(&appex_dir).unwrap();
+        fs::write(
+            appex_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>io.augite.stranger.PacketTunnel</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"
+[[extensions]]
+bundle_id = "io.augite.stranger.PacketTunnel"
+name = "Stranger Tunnel"
+
+[[extensions]]
+bundle_id = "io.augite.stranger.Widget"
+name = "Widget"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            r#"{
+  "name": "Stranger",
+  "id": "io.augite.stranger",
+  "ios": {
+    "extensions": [
+      {
+        "path": "apple/CustomDir.appex",
+        "entitlements": {
+          "com.apple.security.application-groups": ["group.io.augite.stranger"],
+          "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"]
+        }
+      },
+      {
+        "path": "apple/Widget.appex",
+        "entitlements": {
+          "com.apple.security.application-groups": ["group.io.augite.widget"]
+        }
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        let m = ProjectManifest::load(dir.path()).unwrap();
+        let tunnel_caps = m.capabilities_for_extension_on(&m.extensions[0], Platform::Ios);
+        assert_eq!(tunnel_caps.app_groups, vec!["group.io.augite.stranger"]);
+        assert!(tunnel_caps.network_extension);
+
+        let widget_caps = m.capabilities_for_extension_on(&m.extensions[1], Platform::Ios);
+        assert_eq!(widget_caps.app_groups, vec!["group.io.augite.widget"]);
+        assert!(!widget_caps.network_extension);
     }
 }

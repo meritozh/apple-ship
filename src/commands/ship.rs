@@ -89,6 +89,7 @@ pub fn ship_with_vault(
             &cfg,
             &project_manifest,
             allow_create_dev_id,
+            false,
         )?
     } else {
         // Read-only vault mode (e.g. CI with read-only deploy key): read directly from Vault.

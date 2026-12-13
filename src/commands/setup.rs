@@ -114,6 +114,7 @@ fn run_vault_setup(
         &resolved,
         &project_manifest,
         opts.create_cert,
+        false,
     )? {
         println!(
             "profile   {:<6} {:<12} {}  uuid={}  ok",
