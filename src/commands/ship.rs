@@ -71,6 +71,7 @@ pub fn ship_with_vault(
     let p8_pem = vault.read_api_key_p8()?;
     let cfg = detect::resolve_config(root, kind, &manifest.team_id)?;
     let project_manifest = ProjectManifest::load(root)?;
+    project_manifest.validate_channel(root, platform, channel)?;
 
     let required_roles = policy::required_cert_roles(platform, channel);
     let mut loaded_certs = Vec::new();

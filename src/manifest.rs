@@ -206,6 +206,24 @@ impl ProjectManifest {
         !self.capabilities.is_empty() || !self.extensions.is_empty()
     }
 
+    /// Reject channel/entitlement combinations that Apple's provisioning profiles disallow
+    /// before spending time creating ASC profiles or running build hooks.
+    pub fn validate_channel(
+        &self,
+        app_dir: &Path,
+        platform: Platform,
+        channel: Channel,
+    ) -> Result<()> {
+        if platform == Platform::MacOs && channel == Channel::DeveloperId {
+            if let Some(appex_ne) = find_macos_appex_network_extension(app_dir) {
+                bail!(
+                    "macOS `developer-id` (`MAC_APP_DIRECT`) provisioning profiles do not grant Network Extension App Extension entitlement `{appex_ne}` (only `*-systemextension` variants are allowed under Developer ID; see Apple TN3134).\n  - For App Extension (`.appex`) distribution, use `--channel app-store` (or `--channel development` locally).\n  - For Developer ID distribution, migrate the extension to a System Extension (`{appex_ne}-systemextension`)."
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn nsh_platform(&self, platform: Platform) -> &NshPlatformCapabilities {
         match platform {
             Platform::MacOs => &self.nsh_macos,
@@ -393,6 +411,50 @@ fn collect_entitlements(ent: &serde_json::Value, caps: &mut CapabilitiesConfig) 
     {
         caps.network_extension = true;
     }
+}
+
+/// Network Extension entitlements that Apple only permits in App Extensions (`.appex`),
+/// i.e. Mac App Store (`MAC_APP_STORE`) and Development (`MAC_APP_DEVELOPMENT`) profiles —
+/// never in Developer ID (`MAC_APP_DIRECT`) profiles.
+const MACOS_APPEX_ONLY_NE_ENTITLEMENTS: &[&str] = &[
+    "packet-tunnel-provider",
+    "app-proxy-provider",
+    "content-filter-provider",
+    "dns-proxy",
+];
+
+fn find_macos_appex_network_extension(app_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(app_dir.join("nsh.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let macos = val.get("macos")?;
+
+    let check_entitlements = |ent: &serde_json::Value| -> Option<String> {
+        let arr = ent
+            .get("com.apple.developer.networking.networkextension")
+            .and_then(|v| v.as_array())?;
+        for item in arr.iter().filter_map(|v| v.as_str()) {
+            if MACOS_APPEX_ONLY_NE_ENTITLEMENTS.contains(&item) {
+                return Some(item.to_string());
+            }
+        }
+        None
+    };
+
+    if let Some(ent) = macos.get("entitlements") {
+        if let Some(found) = check_entitlements(ent) {
+            return Some(found);
+        }
+    }
+    if let Some(exts) = macos.get("extensions").and_then(|e| e.as_array()) {
+        for ext in exts {
+            if let Some(ent) = ext.get("entitlements") {
+                if let Some(found) = check_entitlements(ent) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -621,5 +683,55 @@ name = "Widget"
         let widget_caps = m.capabilities_for_extension_on(&m.extensions[1], Platform::Ios);
         assert_eq!(widget_caps.app_groups, vec!["group.io.augite.widget"]);
         assert!(!widget_caps.network_extension);
+    }
+
+    #[test]
+    fn rejects_macos_developer_id_with_appex_network_extension() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            r#"{
+  "name": "Stranger",
+  "id": "io.augite.stranger",
+  "macos": {
+    "entitlements": {
+      "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let m = ProjectManifest::load(dir.path()).unwrap();
+        let err = m
+            .validate_channel(dir.path(), Platform::MacOs, Channel::DeveloperId)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("packet-tunnel-provider"));
+        assert!(err.contains("app-store"));
+        m.validate_channel(dir.path(), Platform::MacOs, Channel::AppStore)
+            .unwrap();
+        m.validate_channel(dir.path(), Platform::MacOs, Channel::Development)
+            .unwrap();
+    }
+
+    #[test]
+    fn allows_macos_developer_id_with_system_extension() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("nsh.json"),
+            r#"{
+  "name": "Stranger",
+  "id": "io.augite.stranger",
+  "macos": {
+    "entitlements": {
+      "com.apple.developer.networking.networkextension": ["packet-tunnel-provider-systemextension"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let m = ProjectManifest::load(dir.path()).unwrap();
+        m.validate_channel(dir.path(), Platform::MacOs, Channel::DeveloperId)
+            .unwrap();
     }
 }

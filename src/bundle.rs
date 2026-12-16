@@ -38,6 +38,7 @@ impl SigningContext<'_> {
 /// Legacy Developer ID entry point (used when CI runs with legacy APPLE_CERTIFICATE secrets).
 pub fn ship_developer_id(root: &Path, config: &Config) -> Result<PathBuf> {
     let manifest = crate::manifest::ProjectManifest::load(root)?;
+    manifest.validate_channel(root, Platform::MacOs, Channel::DeveloperId)?;
     manifest.run_pre_build(root, Platform::MacOs, Some(Channel::DeveloperId))?;
     match config.kind {
         Kind::Gpui => ship_gpui_developer_id(root, config, None, None, None),
@@ -186,6 +187,354 @@ fn pre_embed_macos_nsh_extension_profiles(root: &Path, profiles: &[VaultProfile]
         }
     }
     Ok(())
+}
+
+struct NshMacOsExtension {
+    bundle_name: String,
+    entitlements: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn read_nsh_json(root: &Path) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(root.join("nsh.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn nsh_macos_extensions(root: &Path) -> Vec<NshMacOsExtension> {
+    let Some(val) = read_nsh_json(root) else {
+        return Vec::new();
+    };
+    let Some(exts) = val
+        .get("macos")
+        .and_then(|m| m.get("extensions"))
+        .and_then(|e| e.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ext in exts {
+        let Some(rel_path) = ext.get("path").and_then(|p| p.as_str()) else {
+            continue;
+        };
+        let Some(bundle_name) = Path::new(rel_path).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let entitlements = ext
+            .get("entitlements")
+            .and_then(|v| v.as_object())
+            .cloned();
+        out.push(NshMacOsExtension {
+            bundle_name: bundle_name.to_string(),
+            entitlements,
+        });
+    }
+    out
+}
+
+fn nsh_macos_app_entitlements(root: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    read_nsh_json(root)?
+        .get("macos")?
+        .get("entitlements")?
+        .as_object()
+        .cloned()
+}
+
+fn nsh_macos_category(root: &Path) -> Option<String> {
+    read_nsh_json(root)?
+        .get("macos")?
+        .get("infoPlist")?
+        .get("LSApplicationCategoryType")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_profile_app_id_and_team(profile_path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(bytes) = fs::read(profile_path) else {
+        return (None, None);
+    };
+    let xml_start = bytes.windows(5).position(|w| w == b"<?xml");
+    let xml_end = bytes
+        .windows(8)
+        .rposition(|w| w == b"</plist>")
+        .map(|pos| pos + 8);
+    let (Some(start), Some(end)) = (xml_start, xml_end) else {
+        return (None, None);
+    };
+    if end <= start {
+        return (None, None);
+    }
+    let Ok(val) = plist::Value::from_reader_xml(&bytes[start..end]) else {
+        return (None, None);
+    };
+    let Some(dict) = val.as_dictionary() else {
+        return (None, None);
+    };
+    let ent = dict.get("Entitlements").and_then(|v| v.as_dictionary());
+    let app_id = ent
+        .and_then(|e| e.get("com.apple.application-identifier"))
+        .and_then(|v| v.as_string())
+        .map(str::to_string);
+    let team_id = ent
+        .and_then(|e| e.get("com.apple.developer.team-identifier"))
+        .and_then(|v| v.as_string())
+        .map(str::to_string)
+        .or_else(|| {
+            dict.get("TeamIdentifier")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+        });
+    (app_id, team_id)
+}
+
+fn json_to_plist_value(v: &serde_json::Value) -> Result<plist::Value> {
+    Ok(match v {
+        serde_json::Value::Bool(b) => plist::Value::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                plist::Value::Integer(i.into())
+            } else if let Some(u) = n.as_u64() {
+                plist::Value::Integer(u.into())
+            } else if let Some(f) = n.as_f64() {
+                plist::Value::Real(f)
+            } else {
+                bail!("unsupported JSON number in entitlements: {n}");
+            }
+        }
+        serde_json::Value::String(s) => plist::Value::String(s.clone()),
+        serde_json::Value::Array(items) => {
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items {
+                arr.push(json_to_plist_value(item)?);
+            }
+            plist::Value::Array(arr)
+        }
+        serde_json::Value::Object(map) => {
+            let mut dict = plist::Dictionary::new();
+            for (k, val) in map {
+                dict.insert(k.clone(), json_to_plist_value(val)?);
+            }
+            plist::Value::Dictionary(dict)
+        }
+        serde_json::Value::Null => bail!("null value is not valid in Apple entitlements"),
+    })
+}
+
+fn write_nsh_entitlements_plist(
+    base: Option<&serde_json::Map<String, serde_json::Value>>,
+    profile_path: Option<&Path>,
+    team_id: &str,
+    bundle_id: &str,
+    force_sandbox: bool,
+    dest: &Path,
+) -> Result<()> {
+    let mut dict = plist::Dictionary::new();
+    if let Some(map) = base {
+        for (k, v) in map {
+            dict.insert(k.clone(), json_to_plist_value(v)?);
+        }
+    }
+    if force_sandbox && !dict.contains_key("com.apple.security.app-sandbox") {
+        dict.insert(
+            "com.apple.security.app-sandbox".into(),
+            plist::Value::Boolean(true),
+        );
+    }
+    let (prof_app_id, prof_team_id) = profile_path
+        .map(extract_profile_app_id_and_team)
+        .unwrap_or((None, None));
+    let resolved_team = prof_team_id.unwrap_or_else(|| team_id.to_string());
+    let resolved_app_id = prof_app_id.unwrap_or_else(|| format!("{resolved_team}.{bundle_id}"));
+    dict.insert(
+        "com.apple.application-identifier".into(),
+        plist::Value::String(resolved_app_id),
+    );
+    dict.insert(
+        "com.apple.developer.team-identifier".into(),
+        plist::Value::String(resolved_team),
+    );
+    plist::Value::Dictionary(dict)
+        .to_file_xml(dest)
+        .with_context(|| format!("write entitlements plist {}", dest.display()))?;
+    Ok(())
+}
+
+fn strip_mas_updater_metadata(app: &Path) -> Result<()> {
+    let app_json = app.join("Contents/Resources/nsh/app.json");
+    if app_json.is_file() {
+        let text = fs::read_to_string(&app_json)?;
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(obj) = val.as_object_mut() {
+                if obj.remove("updater").is_some() {
+                    fs::write(&app_json, serde_json::to_string(&val)?)?;
+                }
+            }
+        }
+    }
+    let updater_json = app.join("Contents/Resources/nsh-updater.json");
+    if updater_json.is_file() {
+        let _ = fs::remove_file(&updater_json);
+    }
+    Ok(())
+}
+
+/// Embed each extension's own provisioning profile, stamp matching bundle versions,
+/// inject `com.apple.application-identifier` + `com.apple.developer.team-identifier`,
+/// and re-sign all macOS `.appex` bundles and the enclosing `.app` inside-out.
+fn resign_macos_nsh_app_and_extensions(
+    app: &Path,
+    root: &Path,
+    config: &Config,
+    ctx: &SigningContext<'_>,
+    is_app_store: bool,
+) -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("apple-ship-ent-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&tmp_dir)?;
+
+    let res = (|| -> Result<()> {
+        let configured_exts = nsh_macos_extensions(root);
+        let plugins_dir = app.join("Contents/PlugIns");
+        if plugins_dir.is_dir() {
+            let mut appex_paths: Vec<PathBuf> = fs::read_dir(&plugins_dir)?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("appex"))
+                .collect();
+            appex_paths.sort();
+
+            for (idx, appex_path) in appex_paths.iter().enumerate() {
+                let ext_plist_path = appex_path.join("Contents/Info.plist");
+                let plist_val = plist::Value::from_file(&ext_plist_path)
+                    .with_context(|| format!("read {}", ext_plist_path.display()))?;
+                let ext_bid = plist_val
+                    .as_dictionary()
+                    .and_then(|d| d.get("CFBundleIdentifier"))
+                    .and_then(|v| v.as_string())
+                    .map(str::to_string)
+                    .with_context(|| {
+                        format!(
+                            "extension Info.plist missing CFBundleIdentifier: {}",
+                            ext_plist_path.display()
+                        )
+                    })?;
+
+                stamp::write_plist_versions(&ext_plist_path, &config.version, config.build)?;
+
+                let ext_prof = ctx.profiles.iter().find(|p| p.meta.bundle_id == ext_bid);
+                if is_app_store && ext_prof.is_none() {
+                    bail!(
+                        "missing Mac App Store provisioning profile for extension `{ext_bid}` (add it to `apple-ship.toml` `[[extensions]]`)"
+                    );
+                }
+                if let Some(prof) = ext_prof {
+                    let dest = appex_path.join("Contents/embedded.provisionprofile");
+                    fs::copy(&prof.profile_path, &dest).with_context(|| {
+                        format!(
+                            "embed extension profile {} into {}",
+                            prof.profile_path.display(),
+                            dest.display()
+                        )
+                    })?;
+                }
+
+                let ext_name = appex_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let ext_ent_map = configured_exts
+                    .iter()
+                    .find(|e| e.bundle_name == ext_name)
+                    .and_then(|e| e.entitlements.as_ref());
+
+                let ext_ent_file = tmp_dir.join(format!("ext-{idx}.entitlements"));
+                write_nsh_entitlements_plist(
+                    ext_ent_map,
+                    ext_prof.map(|p| p.profile_path.as_path()),
+                    ctx.team_id,
+                    &ext_bid,
+                    is_app_store,
+                    &ext_ent_file,
+                )?;
+
+                let ext_fw_dir = appex_path.join("Contents/Frameworks");
+                if ext_fw_dir.is_dir() {
+                    for entry in fs::read_dir(&ext_fw_dir)?.flatten() {
+                        let p = entry.path();
+                        let ext = p.extension().and_then(|e| e.to_str());
+                        if matches!(ext, Some("framework" | "dylib" | "so")) {
+                            codesign_path_with_keychain(
+                                &ctx.app_identity,
+                                &p,
+                                None,
+                                true,
+                                Some(ctx.keychain.path()),
+                            )?;
+                        }
+                    }
+                }
+
+                codesign_path_with_keychain(
+                    &ctx.app_identity,
+                    appex_path,
+                    Some(&ext_ent_file),
+                    true,
+                    Some(ctx.keychain.path()),
+                )?;
+            }
+        }
+
+        if is_app_store {
+            strip_mas_updater_metadata(app)?;
+        }
+
+        if let Some(primary) = ctx.primary_profile() {
+            fs::copy(
+                &primary.profile_path,
+                app.join("Contents/embedded.provisionprofile"),
+            )?;
+        }
+
+        let app_ent_map = nsh_macos_app_entitlements(root);
+        let app_ent_file = tmp_dir.join("app.entitlements");
+        write_nsh_entitlements_plist(
+            app_ent_map.as_ref(),
+            ctx.primary_profile().map(|p| p.profile_path.as_path()),
+            ctx.team_id,
+            &config.bundle_id,
+            is_app_store,
+            &app_ent_file,
+        )?;
+
+        codesign_path_with_keychain(
+            &ctx.app_identity,
+            app,
+            Some(&app_ent_file),
+            true,
+            Some(ctx.keychain.path()),
+        )?;
+
+        macos::run(
+            "codesign",
+            &[
+                "--verify",
+                "--deep",
+                "--strict",
+                "--verbose=2",
+                &app.to_string_lossy(),
+            ],
+        )?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
 }
 
 fn build_nsh_macos(
@@ -597,16 +946,52 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
 
     match config.kind {
         Kind::Nsh => {
+            let has_macos_exts = !nsh_macos_extensions(root).is_empty();
+            if !has_macos_exts {
+                pre_embed_macos_nsh_extension_profiles(root, &ctx.profiles)?;
+                let mut cmd = build_cmd("nsh");
+                cmd.args(["package", "--target", "macos", "--format", "pkg", "--out"])
+                    .arg(&out_dir)
+                    .arg("--sign")
+                    .arg(&ctx.app_identity)
+                    .arg("--profile")
+                    .arg(&profile.profile_path)
+                    .arg("--installer-sign")
+                    .arg(installer_identity)
+                    .arg("--id")
+                    .arg(&config.bundle_id)
+                    .arg("--app-version")
+                    .arg(&config.version);
+                if config.build > 0 {
+                    cmd.arg("--build").arg(config.build.to_string());
+                }
+                let status = cmd
+                    .current_dir(root)
+                    .status()
+                    .context("nsh package --target macos --format pkg")?;
+                if !status.success() {
+                    bail!("nsh package --target macos --format pkg failed");
+                }
+                return find_ext_recursive(&out_dir, "pkg");
+            }
+
+            // `nsh package --target macos --format pkg` currently refuses `macos.extensions`.
+            // Build the signed `.app` with `nsh package --target macos`, embed and re-sign each
+            // `.appex` with its own MAC_APP_STORE profile + full entitlements, strip updater
+            // metadata, re-sign the main `.app` inside-out, and wrap with `productbuild`.
+            if nsh_macos_category(root).is_none() {
+                bail!(
+                    "Mac App Store packages require `nsh.json` `macos.infoPlist.LSApplicationCategoryType` (e.g. \"public.app-category.utilities\")"
+                );
+            }
             pre_embed_macos_nsh_extension_profiles(root, &ctx.profiles)?;
             let mut cmd = build_cmd("nsh");
-            cmd.args(["package", "--target", "macos", "--format", "pkg", "--out"])
+            cmd.args(["package", "--target", "macos", "--out"])
                 .arg(&out_dir)
                 .arg("--sign")
                 .arg(&ctx.app_identity)
                 .arg("--profile")
                 .arg(&profile.profile_path)
-                .arg("--installer-sign")
-                .arg(installer_identity)
                 .arg("--id")
                 .arg(&config.bundle_id)
                 .arg("--app-version")
@@ -617,11 +1002,29 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
             let status = cmd
                 .current_dir(root)
                 .status()
-                .context("nsh package --target macos --format pkg")?;
+                .context("nsh package --target macos")?;
             if !status.success() {
-                bail!("nsh package --target macos --format pkg failed");
+                bail!("nsh package --target macos failed");
             }
-            find_ext_recursive(&out_dir, "pkg")
+
+            let app = find_ext_recursive(&out_dir, "app")?;
+            resign_macos_nsh_app_and_extensions(&app, root, config, ctx, true)?;
+
+            let pkg = out_dir.join(format!("{}.pkg", config.product_name));
+            macos::run(
+                "productbuild",
+                &[
+                    "--component",
+                    &app.to_string_lossy(),
+                    "/Applications",
+                    "--sign",
+                    installer_identity,
+                    "--keychain",
+                    &ctx.keychain.path().to_string_lossy(),
+                    &pkg.to_string_lossy(),
+                ],
+            )?;
+            Ok(pkg)
         }
         Kind::Gpui => {
             let bin_path = build_gpui(root, config)?;
@@ -997,7 +1400,11 @@ fn build_macos_development(
             if !status.success() {
                 bail!("nsh package --target macos failed");
             }
-            find_ext_recursive(&out_dir, "app")
+            let app = find_ext_recursive(&out_dir, "app")?;
+            if !nsh_macos_extensions(root).is_empty() && !ctx.profiles.is_empty() {
+                resign_macos_nsh_app_and_extensions(&app, root, config, ctx, false)?;
+            }
+            Ok(app)
         }
         Kind::Native => {
             let native = config.native()?;
@@ -1475,5 +1882,88 @@ mod tests {
             dict.get("CFBundleIconFile").and_then(|v| v.as_string()),
             Some("AppIcon")
         );
+    }
+
+    #[test]
+    fn writes_nsh_entitlements_with_profile_ids_and_sandbox() {
+        let dir = tempdir().unwrap();
+        let profile = dir.path().join("ext.provisionprofile");
+        let fake_cms = b"\x30\x82fake-der-prefix<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>Entitlements</key><dict>
+  <key>com.apple.application-identifier</key><string>TEAM123456.io.augite.stranger.PacketTunnel</string>
+  <key>com.apple.developer.team-identifier</key><string>TEAM123456</string>
+</dict>
+</dict></plist>\x00\x01suffix";
+        fs::write(&profile, fake_cms).unwrap();
+
+        let base: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r#"{
+              "com.apple.security.network.client": true,
+              "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"]
+            }"#,
+        )
+        .unwrap();
+
+        let out = dir.path().join("ext.entitlements");
+        write_nsh_entitlements_plist(
+            Some(&base),
+            Some(&profile),
+            "FALLBACK99",
+            "io.augite.stranger.PacketTunnel",
+            true,
+            &out,
+        )
+        .unwrap();
+
+        let val = plist::Value::from_file(&out).unwrap();
+        let dict = val.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("com.apple.application-identifier")
+                .and_then(|v| v.as_string()),
+            Some("TEAM123456.io.augite.stranger.PacketTunnel")
+        );
+        assert_eq!(
+            dict.get("com.apple.developer.team-identifier")
+                .and_then(|v| v.as_string()),
+            Some("TEAM123456")
+        );
+        assert_eq!(
+            dict.get("com.apple.security.app-sandbox")
+                .and_then(|v| v.as_boolean()),
+            Some(true)
+        );
+        assert_eq!(
+            dict.get("com.apple.developer.networking.networkextension")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_string()),
+            Some("packet-tunnel-provider")
+        );
+    }
+
+    #[test]
+    fn strips_mas_updater_metadata() {
+        let dir = tempdir().unwrap();
+        let app = dir.path().join("Stranger.app");
+        let nsh_res = app.join("Contents/Resources/nsh");
+        fs::create_dir_all(&nsh_res).unwrap();
+        let app_json = nsh_res.join("app.json");
+        fs::write(
+            &app_json,
+            r#"{"name":"Stranger","id":"io.augite.stranger","updater":{"github":"meritozh/stranger"}}"#,
+        )
+        .unwrap();
+        let updater_json = app.join("Contents/Resources/nsh-updater.json");
+        fs::write(&updater_json, "{}").unwrap();
+
+        strip_mas_updater_metadata(&app).unwrap();
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&app_json).unwrap()).unwrap();
+        assert!(parsed.get("updater").is_none());
+        assert_eq!(parsed.get("id").and_then(|v| v.as_str()), Some("io.augite.stranger"));
+        assert!(!updater_json.exists());
     }
 }
