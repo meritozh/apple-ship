@@ -380,6 +380,177 @@ fn strip_mas_updater_metadata(app: &Path) -> Result<()> {
     Ok(())
 }
 
+struct XcodeSdkMetadata {
+    build_machine_os_build: String,
+    dt_platform_name: &'static str,
+    dt_platform_version: String,
+    dt_platform_build: String,
+    dt_sdk_name: String,
+    dt_sdk_build: String,
+    dt_xcode: String,
+    dt_xcode_build: String,
+}
+
+impl XcodeSdkMetadata {
+    fn detect(platform: Platform) -> Result<Self> {
+        let sdk = match platform {
+            Platform::Ios => "iphoneos",
+            Platform::MacOs => "macosx",
+        };
+        let sdk_version = macos::run("xcrun", &["--sdk", sdk, "--show-sdk-version"])?
+            .trim()
+            .to_string();
+        let sdk_build = macos::run("xcrun", &["--sdk", sdk, "--show-sdk-build-version"])?
+            .trim()
+            .to_string();
+        let platform_version = macos::run("xcrun", &["--sdk", sdk, "--show-sdk-platform-version"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sdk_version.clone());
+        let build_machine_os_build = macos::run("sw_vers", &["-buildVersion"])?
+            .trim()
+            .to_string();
+        let xcode_out = macos::run("xcodebuild", &["-version"])?;
+        let (dt_xcode, dt_xcode_build) = parse_xcodebuild_version(&xcode_out)
+            .context("failed to parse `xcodebuild -version` output")?;
+
+        Ok(Self {
+            build_machine_os_build,
+            dt_platform_name: sdk,
+            dt_platform_version: platform_version,
+            dt_platform_build: sdk_build.clone(),
+            dt_sdk_name: format!("{sdk}{sdk_version}"),
+            dt_sdk_build: sdk_build,
+            dt_xcode,
+            dt_xcode_build,
+        })
+    }
+}
+
+fn parse_xcodebuild_version(output: &str) -> Option<(String, String)> {
+    let mut dt_xcode = None;
+    let mut dt_xcode_build = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Xcode ") {
+            let mut parts = rest.trim().split('.');
+            let major: u32 = parts.next()?.parse().ok()?;
+            let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let patch: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            dt_xcode = Some(format!("{:04}", major * 100 + minor * 10 + patch));
+        } else if let Some(rest) = trimmed.strip_prefix("Build version ") {
+            let b = rest.trim();
+            if !b.is_empty() {
+                dt_xcode_build = Some(b.to_string());
+            }
+        }
+    }
+    Some((dt_xcode?, dt_xcode_build?))
+}
+
+fn stamp_app_store_sdk_metadata(
+    plist_path: &Path,
+    platform: Platform,
+    meta: &XcodeSdkMetadata,
+) -> Result<()> {
+    let mut value =
+        plist::Value::from_file(plist_path).with_context(|| format!("read {}", plist_path.display()))?;
+    let dict = value
+        .as_dictionary_mut()
+        .context("Info.plist root is not a dict")?;
+
+    let insert_str = |d: &mut plist::Dictionary, key: &str, val: &str| {
+        if !d.contains_key(key) && !val.is_empty() {
+            d.insert(key.into(), plist::Value::String(val.to_string()));
+        }
+    };
+
+    insert_str(dict, "BuildMachineOSBuild", &meta.build_machine_os_build);
+    insert_str(dict, "DTCompiler", "com.apple.compilers.llvm.clang.1_0");
+    insert_str(dict, "DTPlatformName", meta.dt_platform_name);
+    insert_str(dict, "DTPlatformVersion", &meta.dt_platform_version);
+    insert_str(dict, "DTPlatformBuild", &meta.dt_platform_build);
+    insert_str(dict, "DTSDKName", &meta.dt_sdk_name);
+    insert_str(dict, "DTSDKBuild", &meta.dt_sdk_build);
+    insert_str(dict, "DTXcode", &meta.dt_xcode);
+    insert_str(dict, "DTXcodeBuild", &meta.dt_xcode_build);
+
+    let supported_platform = match platform {
+        Platform::Ios => "iPhoneOS",
+        Platform::MacOs => "MacOSX",
+    };
+    if !dict.contains_key("CFBundleSupportedPlatforms") {
+        dict.insert(
+            "CFBundleSupportedPlatforms".into(),
+            plist::Value::Array(vec![plist::Value::String(supported_platform.into())]),
+        );
+    }
+
+    if platform == Platform::Ios {
+        if !dict.contains_key("UIDeviceFamily") {
+            dict.insert(
+                "UIDeviceFamily".into(),
+                plist::Value::Array(vec![
+                    plist::Value::Integer(1.into()),
+                    plist::Value::Integer(2.into()),
+                ]),
+            );
+        }
+        match dict.get_mut("UIRequiredDeviceCapabilities") {
+            Some(plist::Value::Array(caps)) => {
+                if !caps.iter().any(|v| v.as_string() == Some("arm64")) {
+                    caps.push(plist::Value::String("arm64".into()));
+                }
+            }
+            None => {
+                dict.insert(
+                    "UIRequiredDeviceCapabilities".into(),
+                    plist::Value::Array(vec![plist::Value::String("arm64".into())]),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    value
+        .to_file_xml(plist_path)
+        .with_context(|| format!("write {}", plist_path.display()))?;
+    Ok(())
+}
+
+/// Ensure every iOS `.appex` listed in `nsh.json` `ios.extensions` has App Store-required
+/// Xcode/SDK `DT*` metadata, `UIRequiredDeviceCapabilities` (`arm64`), and matching versions
+/// before `nsh package --target ios` copies and signs it into the `.ipa`.
+fn prepare_nsh_ios_extension_plists(root: &Path, config: &Config) -> Result<()> {
+    let Some(val) = read_nsh_json(root) else {
+        return Ok(());
+    };
+    let Some(exts) = val
+        .get("ios")
+        .and_then(|i| i.get("extensions"))
+        .and_then(|e| e.as_array())
+    else {
+        return Ok(());
+    };
+    let plist_paths: Vec<PathBuf> = exts
+        .iter()
+        .filter_map(|ext| ext.get("path").and_then(|p| p.as_str()))
+        .map(|rel| root.join(rel).join("Info.plist"))
+        .filter(|p| p.is_file())
+        .collect();
+    if plist_paths.is_empty() {
+        return Ok(());
+    }
+
+    let meta = XcodeSdkMetadata::detect(Platform::Ios)?;
+    for plist_path in plist_paths {
+        stamp::write_plist_versions(&plist_path, &config.version, config.build)?;
+        stamp_app_store_sdk_metadata(&plist_path, Platform::Ios, &meta)?;
+    }
+    Ok(())
+}
+
 /// Embed each extension's own provisioning profile, stamp matching bundle versions,
 /// inject `com.apple.application-identifier` + `com.apple.developer.team-identifier`,
 /// and re-sign all macOS `.appex` bundles and the enclosing `.app` inside-out.
@@ -399,6 +570,11 @@ fn resign_macos_nsh_app_and_extensions(
     fs::create_dir_all(&tmp_dir)?;
 
     let res = (|| -> Result<()> {
+        let macos_sdk_meta = if is_app_store {
+            Some(XcodeSdkMetadata::detect(Platform::MacOs)?)
+        } else {
+            None
+        };
         let configured_exts = nsh_macos_extensions(root);
         let plugins_dir = app.join("Contents/PlugIns");
         if plugins_dir.is_dir() {
@@ -426,6 +602,9 @@ fn resign_macos_nsh_app_and_extensions(
                     })?;
 
                 stamp::write_plist_versions(&ext_plist_path, &config.version, config.build)?;
+                if let Some(meta) = &macos_sdk_meta {
+                    stamp_app_store_sdk_metadata(&ext_plist_path, Platform::MacOs, meta)?;
+                }
 
                 let ext_prof = ctx.profiles.iter().find(|p| p.meta.bundle_id == ext_bid);
                 if is_app_store && ext_prof.is_none() {
@@ -492,6 +671,12 @@ fn resign_macos_nsh_app_and_extensions(
 
         if is_app_store {
             strip_mas_updater_metadata(app)?;
+            if let Some(meta) = &macos_sdk_meta {
+                let app_plist = app.join("Contents/Info.plist");
+                if app_plist.is_file() {
+                    stamp_app_store_sdk_metadata(&app_plist, Platform::MacOs, meta)?;
+                }
+            }
         }
 
         if let Some(primary) = ctx.primary_profile() {
@@ -1164,6 +1349,7 @@ fn ship_ios_distribution(
 
     match config.kind {
         Kind::Nsh => {
+            prepare_nsh_ios_extension_plists(root, config)?;
             let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "ios", "--out"])
                 .arg(&out_dir)
@@ -1301,6 +1487,7 @@ fn build_ios_development(
 
     match config.kind {
         Kind::Nsh => {
+            prepare_nsh_ios_extension_plists(root, config)?;
             let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "ios", "--out"])
                 .arg(&out_dir)
@@ -1965,5 +2152,78 @@ mod tests {
         assert!(parsed.get("updater").is_none());
         assert_eq!(parsed.get("id").and_then(|v| v.as_str()), Some("io.augite.stranger"));
         assert!(!updater_json.exists());
+    }
+
+    #[test]
+    fn parses_xcodebuild_version_output() {
+        assert_eq!(
+            parse_xcodebuild_version("Xcode 27.3\nBuild version 27C47\n"),
+            Some(("2730".into(), "27C47".into()))
+        );
+        assert_eq!(
+            parse_xcodebuild_version("Xcode 16.2.1\nBuild version 16C5032a\n"),
+            Some(("1621".into(), "16C5032a".into()))
+        );
+    }
+
+    #[test]
+    fn stamps_ios_extension_sdk_metadata_and_arm64_capability() {
+        let dir = tempdir().unwrap();
+        let plist_path = dir.path().join("Info.plist");
+        fs::write(
+            &plist_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>io.augite.stranger.PacketTunnel</string>
+<key>CFBundleExecutable</key><string>PacketTunnel</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let meta = XcodeSdkMetadata {
+            build_machine_os_build: "26B131".into(),
+            dt_platform_name: "iphoneos",
+            dt_platform_version: "27.3".into(),
+            dt_platform_build: "24C60".into(),
+            dt_sdk_name: "iphoneos27.3".into(),
+            dt_sdk_build: "24C60".into(),
+            dt_xcode: "2730".into(),
+            dt_xcode_build: "27C47".into(),
+        };
+        stamp_app_store_sdk_metadata(&plist_path, Platform::Ios, &meta).unwrap();
+
+        let val = plist::Value::from_file(&plist_path).unwrap();
+        let dict = val.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("DTPlatformName").and_then(|v| v.as_string()),
+            Some("iphoneos")
+        );
+        assert_eq!(
+            dict.get("DTSDKName").and_then(|v| v.as_string()),
+            Some("iphoneos27.3")
+        );
+        assert_eq!(
+            dict.get("DTXcode").and_then(|v| v.as_string()),
+            Some("2730")
+        );
+        assert_eq!(
+            dict.get("BuildMachineOSBuild").and_then(|v| v.as_string()),
+            Some("26B131")
+        );
+        assert_eq!(
+            dict.get("UIRequiredDeviceCapabilities")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_string()),
+            Some("arm64")
+        );
+        assert_eq!(
+            dict.get("CFBundleSupportedPlatforms")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_string()),
+            Some("iPhoneOS")
+        );
     }
 }
