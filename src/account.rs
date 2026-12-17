@@ -48,14 +48,31 @@ pub fn config_dir() -> Result<PathBuf> {
     Ok(home.join(".config/apple-ship"))
 }
 
-pub fn cache_dir() -> Result<PathBuf> {
-    if let Ok(override_dir) = env::var("APPLE_SHIP_CACHE_DIR") {
-        if !override_dir.trim().is_empty() {
-            return Ok(PathBuf::from(override_dir));
-        }
+pub fn vault_dir() -> Result<PathBuf> {
+    let vault_override = env::var("APPLE_SHIP_VAULT_DIR").ok();
+    let cache_override = env::var("APPLE_SHIP_CACHE_DIR").ok();
+    resolve_vault_dir(
+        vault_override.as_deref(),
+        cache_override.as_deref(),
+        home_dir,
+    )
+}
+
+fn resolve_vault_dir<F>(
+    vault_override: Option<&str>,
+    cache_override: Option<&str>,
+    home: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce() -> Result<PathBuf>,
+{
+    if let Some(override_dir) = vault_override.filter(|s| !s.trim().is_empty()) {
+        return Ok(PathBuf::from(override_dir));
     }
-    let home = home_dir()?;
-    Ok(home.join(".cache/apple-ship"))
+    if let Some(override_dir) = cache_override.filter(|s| !s.trim().is_empty()) {
+        return Ok(PathBuf::from(override_dir).join("vaults"));
+    }
+    Ok(home()?.join(".vault/apple-ship"))
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -70,7 +87,7 @@ pub fn config_path() -> Result<PathBuf> {
 
 pub fn vault_cache_dir(account_name: &str) -> Result<PathBuf> {
     validate_name(account_name)?;
-    Ok(cache_dir()?.join("vaults").join(account_name))
+    Ok(vault_dir()?.join(account_name))
 }
 
 pub fn load_config() -> Result<AccountsConfig> {
@@ -198,5 +215,22 @@ mod tests {
         assert_eq!(name, "personal");
 
         assert!(resolve_account_from(&loaded, Some("missing")).is_err());
+    }
+
+    #[test]
+    fn resolves_default_vault_dir_and_overrides() {
+        let home = || Ok(PathBuf::from("/Users/test"));
+        assert_eq!(
+            resolve_vault_dir(None, None, home).unwrap(),
+            PathBuf::from("/Users/test/.vault/apple-ship")
+        );
+        assert_eq!(
+            resolve_vault_dir(Some("/custom/vaults"), Some("/legacy/cache"), home).unwrap(),
+            PathBuf::from("/custom/vaults")
+        );
+        assert_eq!(
+            resolve_vault_dir(None, Some("/legacy/cache"), home).unwrap(),
+            PathBuf::from("/legacy/cache/vaults")
+        );
     }
 }
