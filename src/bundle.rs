@@ -1034,6 +1034,9 @@ fn ship_native_developer_id(
     if let Some(kc) = keychain {
         archive_cmd.arg(format!("OTHER_CODE_SIGN_FLAGS=--keychain {}", kc.display()));
     }
+    if config.build > 0 {
+        archive_cmd.arg(format!("CURRENT_PROJECT_VERSION={}", config.build));
+    }
     add_project_args(&mut archive_cmd, root, native);
     let status = archive_cmd.current_dir(root).status()?;
     if !status.success() {
@@ -1276,6 +1279,9 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
                     "OTHER_CODE_SIGN_FLAGS=--keychain {}",
                     ctx.keychain.path().display()
                 ));
+            if config.build > 0 {
+                archive_cmd.arg(format!("CURRENT_PROJECT_VERSION={}", config.build));
+            }
             add_project_args(&mut archive_cmd, root, native);
             let status = archive_cmd.current_dir(root).status()?;
             if !status.success() {
@@ -1408,6 +1414,9 @@ fn ship_ios_distribution(
                     "OTHER_CODE_SIGN_FLAGS=--keychain {}",
                     ctx.keychain.path().display()
                 ));
+            if config.build > 0 {
+                archive_cmd.arg(format!("CURRENT_PROJECT_VERSION={}", config.build));
+            }
             add_project_args(&mut archive_cmd, root, native);
             let status = archive_cmd.current_dir(root).status()?;
             if !status.success() {

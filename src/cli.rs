@@ -124,6 +124,7 @@ pub fn run() -> Result<()> {
             upload,
             no_sync,
             create_cert,
+            bump_build,
         } => ship::run(ship::ShipOptions {
             account: global_account,
             dir: global_dir,
@@ -133,6 +134,7 @@ pub fn run() -> Result<()> {
             upload,
             sync: !no_sync,
             create_cert,
+            bump_build,
         }),
         Commands::Setup {
             platform,
@@ -278,6 +280,9 @@ enum Commands {
         /// Explicitly allow creating a new Developer ID certificate if none exists in the vault
         #[arg(long)]
         create_cert: bool,
+        /// Increment the build number before packaging and persist it to version files
+        #[arg(long, alias = "inc-build")]
+        bump_build: bool,
     },
     /// Configure this repository's GitHub Actions shipping workflow
     Setup {
@@ -494,5 +499,39 @@ mod tests {
     fn accepts_empty_dir_flag() {
         let cli = Cli::try_parse_from(["apple-ship", "nsh-version", "--dir", ""]).unwrap();
         assert_eq!(cli.dir.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn ship_accepts_bump_build_and_alias() {
+        let cli = Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform",
+            "ios",
+            "--channel",
+            "app-store",
+            "--upload",
+            "--bump-build",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Ship { bump_build, .. } => assert!(bump_build),
+            _ => panic!("expected Ship command"),
+        }
+
+        let cli_alias = Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform",
+            "ios",
+            "--channel",
+            "app-store",
+            "--inc-build",
+        ])
+        .unwrap();
+        match cli_alias.command {
+            Commands::Ship { bump_build, .. } => assert!(bump_build),
+            _ => panic!("expected Ship command"),
+        }
     }
 }

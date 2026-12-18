@@ -7,6 +7,32 @@ use anyhow::{bail, Context, Result};
 use crate::config::Config;
 use crate::policy::Kind;
 
+pub struct StampedBackup {
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl StampedBackup {
+    fn new() -> Self {
+        Self { files: Vec::new() }
+    }
+
+    fn record(&mut self, path: &Path) -> Result<()> {
+        if self.files.iter().any(|(p, _)| p == path) {
+            return Ok(());
+        }
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        self.files.push((path.to_path_buf(), bytes));
+        Ok(())
+    }
+
+    pub fn restore(self) -> Result<()> {
+        for (path, bytes) in self.files {
+            fs::write(&path, bytes).with_context(|| format!("restore {}", path.display()))?;
+        }
+        Ok(())
+    }
+}
+
 pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     let mut changed = match config.kind {
         Kind::Gpui => stamp_gpui(root, config)?,
@@ -26,6 +52,103 @@ pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(changed)
+}
+
+/// Stamp only the build number (`nsh.json` `build`, `Info.plist` `CFBundleVersion`,
+/// `project.yml` `CURRENT_PROJECT_VERSION`, and extension `info_plists`) without
+/// changing the marketing version or touching `Cargo.toml` / `Cargo.lock`.
+///
+/// Returns the list of updated paths along with a byte-level backup that can be
+/// restored if a subsequent build step fails.
+pub fn stamp_build_with_backup(
+    root: &Path,
+    config: &Config,
+) -> Result<(Vec<PathBuf>, StampedBackup)> {
+    if config.build == 0 {
+        bail!("build number must be greater than 0");
+    }
+    let mut backup = StampedBackup::new();
+    let mut changed = match config.kind {
+        Kind::Gpui => stamp_gpui_build(root, config, &mut backup)?,
+        Kind::Nsh => stamp_nsh_build(root, config, &mut backup)?,
+        Kind::Native => stamp_native_build(root, config, &mut backup)?,
+    };
+    let manifest = crate::manifest::ProjectManifest::load(root)?;
+    for ext in &manifest.extensions {
+        for rel in &ext.info_plists {
+            let plist_path = root.join(rel);
+            if plist_path.is_file() {
+                backup.record(&plist_path)?;
+                write_plist_build(&plist_path, config.build)?;
+                if !changed.contains(&plist_path) {
+                    changed.push(plist_path);
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        bail!(
+            "cannot persist bumped build number for {} project: no version/build file found",
+            config.kind
+        );
+    }
+    Ok((changed, backup))
+}
+
+fn stamp_nsh_build(
+    root: &Path,
+    config: &Config,
+    backup: &mut StampedBackup,
+) -> Result<Vec<PathBuf>> {
+    let nsh = config.nsh()?;
+    let Some(rel) = &nsh.nsh_json else {
+        bail!("NSH build number bumping requires nsh.json");
+    };
+    let path = root.join(rel);
+    if !path.is_file() {
+        bail!("NSH build number bumping requires {}", path.display());
+    }
+    backup.record(&path)?;
+    set_nsh_json_build(&path, config.build)?;
+    Ok(vec![path])
+}
+
+fn stamp_gpui_build(
+    root: &Path,
+    config: &Config,
+    backup: &mut StampedBackup,
+) -> Result<Vec<PathBuf>> {
+    let gpui = config.gpui()?;
+    let mut changed = Vec::new();
+    if let Some(info_plist) = &gpui.info_plist {
+        let plist_path = root.join(info_plist);
+        if plist_path.is_file() {
+            backup.record(&plist_path)?;
+            write_plist_build(&plist_path, config.build)?;
+            changed.push(plist_path);
+        }
+    }
+    Ok(changed)
+}
+
+fn stamp_native_build(
+    root: &Path,
+    config: &Config,
+    backup: &mut StampedBackup,
+) -> Result<Vec<PathBuf>> {
+    let yml = root.join("project.yml");
+    if !yml.is_file() {
+        bail!("native build number bumping requires project.yml (XcodeGen)");
+    }
+    backup.record(&yml)?;
+    let text = fs::read_to_string(&yml)?;
+    let updated = set_yaml_scalar(
+        &text,
+        "CURRENT_PROJECT_VERSION",
+        &config.build.to_string(),
+    )?;
+    fs::write(&yml, updated)?;
+    Ok(vec![yml])
 }
 
 fn stamp_nsh(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
@@ -65,6 +188,117 @@ fn set_nsh_json_version(path: &Path, version: &str, build: u64) -> Result<()> {
     out.push('\n');
     fs::write(path, out)?;
     Ok(())
+}
+
+fn set_nsh_json_build(path: &Path, build: u64) -> Result<()> {
+    let text = fs::read_to_string(path)?;
+    if let Some(updated) = replace_top_level_json_u64(&text, "build", build) {
+        fs::write(path, updated)?;
+        return Ok(());
+    }
+    let mut v: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("invalid JSON {}", path.display()))?;
+    let obj = v
+        .as_object_mut()
+        .with_context(|| format!("{} root is not an object", path.display()))?;
+    obj.insert("build".into(), serde_json::Value::Number(build.into()));
+    let mut out = serde_json::to_string_pretty(&v)?;
+    out.push('\n');
+    fs::write(path, out)?;
+    Ok(())
+}
+
+fn replace_top_level_json_u64(text: &str, key: &str, new_val: u64) -> Option<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth = 0usize;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    let read_string = |idx: &mut usize| -> Option<String> {
+        if *idx >= len || bytes[*idx] != b'"' {
+            return None;
+        }
+        let start = *idx;
+        *idx += 1;
+        while *idx < len {
+            match bytes[*idx] {
+                b'\\' => {
+                    *idx += 2;
+                }
+                b'"' => {
+                    *idx += 1;
+                    return serde_json::from_str::<String>(&text[start..*idx]).ok();
+                }
+                _ => {
+                    *idx += 1;
+                }
+            }
+        }
+        None
+    };
+
+    while i < len {
+        skip_ws(&mut i);
+        if i >= len {
+            break;
+        }
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                i += 1;
+            }
+            b'"' => {
+                let s = read_string(&mut i)?;
+                if depth == 1 {
+                    let after_str = i;
+                    skip_ws(&mut i);
+                    if i < len && bytes[i] == b':' {
+                        i += 1;
+                        skip_ws(&mut i);
+                        if s == key {
+                            let num_start = i;
+                            while i < len && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                            if i > num_start
+                                && (i == len
+                                    || matches!(
+                                        bytes[i],
+                                        b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'
+                                    ))
+                            {
+                                let mut out = String::with_capacity(text.len() + 4);
+                                out.push_str(&text[..num_start]);
+                                out.push_str(&new_val.to_string());
+                                out.push_str(&text[i..]);
+                                let parsed: serde_json::Value = serde_json::from_str(&out).ok()?;
+                                if parsed.get(key).and_then(|v| v.as_u64()) == Some(new_val) {
+                                    return Some(out);
+                                }
+                            }
+                            return None;
+                        }
+                    } else {
+                        i = after_str;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 fn stamp_gpui(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
@@ -259,6 +493,22 @@ pub fn write_plist_versions(path: &Path, version: &str, build: u64) -> Result<()
             plist::Value::String(build.to_string()),
         );
     }
+    value
+        .to_file_xml(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+pub fn write_plist_build(path: &Path, build: u64) -> Result<()> {
+    let mut value =
+        plist::Value::from_file(path).with_context(|| format!("read {}", path.display()))?;
+    let dict = value
+        .as_dictionary_mut()
+        .context("Info.plist root is not a dict")?;
+    dict.insert(
+        "CFBundleVersion".into(),
+        plist::Value::String(build.to_string()),
+    );
     value
         .to_file_xml(path)
         .with_context(|| format!("write {}", path.display()))?;
@@ -647,5 +897,143 @@ mod tests {
             lockfile_package_version(&rust_dir.join("Cargo.lock"), "my-nsh"),
             "0.2.0"
         );
+    }
+
+    #[test]
+    fn stamp_build_nsh_preserves_formatting_and_updates_extensions() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let orig_nsh = "{\n  \"name\": \"Stranger\",\n  \"id\": \"io.augite.stranger\",\n  \"version\": \"1.0.0\",\n  \"build\": 1,\n  \"nested\": { \"build\": 99 }\n}\n";
+        fs::write(root.join("nsh.json"), orig_nsh).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"stranger\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("apple-ship.toml"),
+            "[[extensions]]\nbundle_id = \"io.augite.stranger.PacketTunnel\"\ninfo_plists = [\"ext/Info.plist\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("ext")).unwrap();
+        let orig_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>"#;
+        fs::write(root.join("ext/Info.plist"), orig_plist).unwrap();
+
+        let cfg = Config {
+            kind: Kind::Nsh,
+            team_id: String::new(),
+            bundle_id: "io.augite.stranger".into(),
+            product_name: "Stranger".into(),
+            version: "1.0.0".into(),
+            build: 2,
+            gpui: None,
+            nsh: Some(NshConfig {
+                nsh_json: Some("nsh.json".into()),
+                cargo_toml: Some("Cargo.toml".into()),
+                entitlements: None,
+                has_updater: false,
+                updater_github: None,
+            }),
+            native: None,
+        };
+
+        let (changed, backup) = stamp_build_with_backup(root, &cfg).unwrap();
+        assert_eq!(
+            changed,
+            vec![root.join("nsh.json"), root.join("ext/Info.plist")]
+        );
+        let updated_nsh = fs::read_to_string(root.join("nsh.json")).unwrap();
+        assert_eq!(
+            updated_nsh,
+            "{\n  \"name\": \"Stranger\",\n  \"id\": \"io.augite.stranger\",\n  \"version\": \"1.0.0\",\n  \"build\": 2,\n  \"nested\": { \"build\": 99 }\n}\n"
+        );
+        let ext_plist = plist::Value::from_file(root.join("ext/Info.plist")).unwrap();
+        let dict = ext_plist.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(|v| v.as_string()),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            dict.get("CFBundleVersion").and_then(|v| v.as_string()),
+            Some("2")
+        );
+
+        backup.restore().unwrap();
+        assert_eq!(fs::read_to_string(root.join("nsh.json")).unwrap(), orig_nsh);
+        assert_eq!(
+            fs::read_to_string(root.join("ext/Info.plist")).unwrap(),
+            orig_plist
+        );
+    }
+
+    #[test]
+    fn stamp_build_nsh_inserts_missing_build_key() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("nsh.json"),
+            "{\"name\":\"Demo\",\"id\":\"com.example.demo\",\"version\":\"1.0.0\"}\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            kind: Kind::Nsh,
+            team_id: String::new(),
+            bundle_id: "com.example.demo".into(),
+            product_name: "Demo".into(),
+            version: "1.0.0".into(),
+            build: 1,
+            gpui: None,
+            nsh: Some(NshConfig {
+                nsh_json: Some("nsh.json".into()),
+                cargo_toml: None,
+                entitlements: None,
+                has_updater: false,
+                updater_github: None,
+            }),
+            native: None,
+        };
+        let (changed, _backup) = stamp_build_with_backup(root, &cfg).unwrap();
+        assert_eq!(changed, vec![root.join("nsh.json")]);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("nsh.json")).unwrap()).unwrap();
+        assert_eq!(parsed["build"], 1);
+        assert_eq!(parsed["version"], "1.0.0");
+    }
+
+    #[test]
+    fn stamp_build_native_updates_only_project_version() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let orig = "settings:\n  base:\n    MARKETING_VERSION: \"1.0.0\"\n    CURRENT_PROJECT_VERSION: \"3\"\n";
+        fs::write(root.join("project.yml"), orig).unwrap();
+        let cfg = Config {
+            kind: Kind::Native,
+            team_id: String::new(),
+            bundle_id: "com.example.native".into(),
+            product_name: "Demo".into(),
+            version: "1.0.0".into(),
+            build: 4,
+            gpui: None,
+            nsh: None,
+            native: Some(crate::config::NativeConfig {
+                project: None,
+                workspace: None,
+                scheme: "Demo".into(),
+            }),
+        };
+        let (changed, backup) = stamp_build_with_backup(root, &cfg).unwrap();
+        assert_eq!(changed, vec![root.join("project.yml")]);
+        let updated = fs::read_to_string(root.join("project.yml")).unwrap();
+        assert!(updated.contains("MARKETING_VERSION: \"1.0.0\""));
+        assert!(updated.contains("CURRENT_PROJECT_VERSION: \"4\""));
+
+        backup.restore().unwrap();
+        assert_eq!(fs::read_to_string(root.join("project.yml")).unwrap(), orig);
     }
 }

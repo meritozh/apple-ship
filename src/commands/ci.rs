@@ -55,6 +55,7 @@ pub fn run(
             false,
             false,
             upload,
+            false,
             Some(&vault_dir),
         )?;
         let _ = fs::remove_dir_all(&vault_dir);

@@ -12,6 +12,7 @@ use crate::detect;
 use crate::macos::{self, TempKeychain};
 use crate::manifest::ProjectManifest;
 use crate::policy::{self, Channel, Kind, Platform};
+use crate::stamp;
 use crate::vault::{self, Vault};
 
 pub struct ShipOptions {
@@ -23,6 +24,7 @@ pub struct ShipOptions {
     pub upload: bool,
     pub sync: bool,
     pub create_cert: bool,
+    pub bump_build: bool,
 }
 
 pub fn run(opts: ShipOptions) -> Result<()> {
@@ -44,6 +46,7 @@ pub fn run(opts: ShipOptions) -> Result<()> {
         opts.sync,
         opts.create_cert,
         opts.upload,
+        opts.bump_build,
         None,
     )?;
     println!("ok        artifact ready at {}", artifact.display());
@@ -65,11 +68,12 @@ pub fn ship_with_vault(
     sync_with_asc: bool,
     allow_create_dev_id: bool,
     upload: bool,
+    bump_build: bool,
     wipe_vault_before_build: Option<&std::path::Path>,
 ) -> Result<PathBuf> {
     let manifest = vault.read_manifest()?;
     let p8_pem = vault.read_api_key_p8()?;
-    let cfg = detect::resolve_config(root, kind, &manifest.team_id)?;
+    let mut cfg = detect::resolve_config(root, kind, &manifest.team_id)?;
     let project_manifest = ProjectManifest::load(root)?;
     project_manifest.validate_channel(root, platform, channel)?;
 
@@ -177,15 +181,46 @@ pub fn ship_with_vault(
         asc_key: Some(asc_key),
     };
 
-    println!(
-        "shipping  {} v{} ({})  platform={platform}  channel={channel}  team={}",
-        cfg.product_name, cfg.version, cfg.kind, cfg.team_id
-    );
+    let prev_build = cfg.build;
+    let build_backup = if bump_build {
+        cfg.build = cfg.build.checked_add(1).context("build number overflow")?;
+        let (_changed, backup) = stamp::stamp_build_with_backup(root, &cfg)?;
+        println!("build     bumped build number {prev_build} -> {}", cfg.build);
+        Some(backup)
+    } else {
+        None
+    };
+
+    if cfg.build > 0 {
+        println!(
+            "shipping  {} v{} (build {}, {})  platform={platform}  channel={channel}  team={}",
+            cfg.product_name, cfg.version, cfg.build, cfg.kind, cfg.team_id
+        );
+    } else {
+        println!(
+            "shipping  {} v{} ({})  platform={platform}  channel={channel}  team={}",
+            cfg.product_name, cfg.version, cfg.kind, cfg.team_id
+        );
+    }
     let build_res = bundle::ship(root, &cfg, platform, channel, &ctx, &project_manifest);
     for temp_prof in isolated_profile_files {
         let _ = std::fs::remove_file(temp_prof);
     }
-    let artifact = build_res?;
+    let artifact = match build_res {
+        Ok(artifact) => artifact,
+        Err(err) => {
+            if let Some(backup) = build_backup {
+                if let Err(restore_err) = backup.restore() {
+                    eprintln!(
+                        "warning: failed to restore build number to {prev_build}: {restore_err}"
+                    );
+                } else {
+                    eprintln!("reverted  build number to {prev_build} after build failure");
+                }
+            }
+            return Err(err);
+        }
+    };
     println!("artifact  {}", artifact.display());
 
     if upload && channel == Channel::AppStore {

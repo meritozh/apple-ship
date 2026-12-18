@@ -21,10 +21,7 @@ pub fn run(spec: &str, kind: Option<Kind>, explicit_dir: Option<&Path>) -> Resul
         None => detect::detect_kind(&layout.app_dir)?,
     };
     let mut cfg = detect::resolve_config(&layout.app_dir, kind, "")?;
-    let current = SemVer::parse(&cfg.version)?;
-    let next = current.bump(version::parse_spec(spec)?)?;
-    cfg.version = next.to_string();
-    cfg.build += 1;
+    let next = apply_release_bump(&mut cfg, spec)?;
 
     let changed = stamp::stamp(&layout.app_dir, &cfg)?;
     if changed.is_empty() {
@@ -43,6 +40,14 @@ pub fn run(spec: &str, kind: Option<Kind>, explicit_dir: Option<&Path>) -> Resul
     println!("released  {tag}  (build {})", cfg.build);
     println!("next      GitHub Actions macOS Ship should start on tag {tag}");
     Ok(())
+}
+
+fn apply_release_bump(cfg: &mut crate::config::Config, spec: &str) -> Result<SemVer> {
+    let current = SemVer::parse(&cfg.version)?;
+    let next = current.bump(version::parse_spec(spec)?)?;
+    cfg.version = next.to_string();
+    cfg.build = 1;
+    Ok(next)
 }
 
 fn relative_to_repo(repo_root: &Path, path: &Path) -> Option<PathBuf> {
@@ -241,5 +246,22 @@ mod tests {
         stage_changed_files(&root, &changed).unwrap();
 
         assert_eq!(staged_files(&root), vec!["Cargo.lock", "Cargo.toml"]);
+    }
+
+    #[test]
+    fn apply_release_bump_resets_build_number_to_one() {
+        let mut cfg = gpui_cfg("1.0.0");
+        cfg.build = 7;
+
+        let next = apply_release_bump(&mut cfg, "patch").unwrap();
+        assert_eq!(next.to_string(), "1.0.1");
+        assert_eq!(cfg.version, "1.0.1");
+        assert_eq!(cfg.build, 1);
+
+        cfg.build = 0;
+        let next = apply_release_bump(&mut cfg, "minor").unwrap();
+        assert_eq!(next.to_string(), "1.1.0");
+        assert_eq!(cfg.version, "1.1.0");
+        assert_eq!(cfg.build, 1);
     }
 }
