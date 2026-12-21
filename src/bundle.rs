@@ -5,10 +5,12 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+use crate::assets;
 use crate::config::{Config, NativeConfig};
 use crate::macos::{
     self, codesign_path_with_keychain, create_dmg, find_identity, notarize, staple, TempKeychain,
 };
+use crate::manifest::ProjectManifest;
 use crate::policy::{Channel, Kind, Platform};
 use crate::stamp;
 use crate::vault::VaultProfile;
@@ -37,13 +39,13 @@ impl SigningContext<'_> {
 
 /// Legacy Developer ID entry point (used when CI runs with legacy APPLE_CERTIFICATE secrets).
 pub fn ship_developer_id(root: &Path, config: &Config) -> Result<PathBuf> {
-    let manifest = crate::manifest::ProjectManifest::load(root)?;
+    let manifest = ProjectManifest::load(root)?;
     manifest.validate_channel(root, Platform::MacOs, Channel::DeveloperId)?;
     manifest.run_pre_build(root, Platform::MacOs, Some(Channel::DeveloperId))?;
     match config.kind {
-        Kind::Gpui => ship_gpui_developer_id(root, config, None, None, None),
-        Kind::Nsh => ship_nsh_developer_id(root, config, None, None, &[], None),
-        Kind::Native => ship_native_developer_id(root, config, None, None, &[], None),
+        Kind::Gpui => ship_gpui_developer_id(root, config, None, None, None, &manifest),
+        Kind::Nsh => ship_nsh_developer_id(root, config, None, None, &[], None, &manifest),
+        Kind::Native => ship_native_developer_id(root, config, None, None, &[], None, &manifest),
     }
 }
 
@@ -54,7 +56,7 @@ pub fn ship(
     platform: Platform,
     channel: Channel,
     ctx: &SigningContext<'_>,
-    project_manifest: &crate::manifest::ProjectManifest,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
     project_manifest.run_pre_build(root, platform, Some(channel))?;
     match (platform, channel) {
@@ -65,6 +67,7 @@ pub fn ship(
                 Some(ctx.app_identity.as_str()),
                 Some(ctx.keychain.path()),
                 ctx.asc_key.as_ref(),
+                project_manifest,
             ),
             Kind::Nsh => ship_nsh_developer_id(
                 root,
@@ -73,6 +76,7 @@ pub fn ship(
                 Some(ctx.keychain.path()),
                 &ctx.profiles,
                 ctx.asc_key.as_ref(),
+                project_manifest,
             ),
             Kind::Native => ship_native_developer_id(
                 root,
@@ -81,14 +85,21 @@ pub fn ship(
                 Some(ctx.keychain.path()),
                 &ctx.profiles,
                 ctx.asc_key.as_ref(),
+                project_manifest,
             ),
         },
-        (Platform::MacOs, Channel::AppStore) => ship_macos_app_store(root, config, ctx),
-        (Platform::Ios, Channel::AppStore | Channel::Adhoc) => {
-            ship_ios_distribution(root, config, channel, ctx)
+        (Platform::MacOs, Channel::AppStore) => {
+            ship_macos_app_store(root, config, ctx, project_manifest)
         }
-        (Platform::Ios, Channel::Development) => build_ios_development(root, config, ctx),
-        (Platform::MacOs, Channel::Development) => build_macos_development(root, config, ctx),
+        (Platform::Ios, Channel::AppStore | Channel::Adhoc) => {
+            ship_ios_distribution(root, config, channel, ctx, project_manifest)
+        }
+        (Platform::Ios, Channel::Development) => {
+            build_ios_development(root, config, ctx, project_manifest)
+        }
+        (Platform::MacOs, Channel::Development) => {
+            build_macos_development(root, config, ctx, project_manifest)
+        }
         (Platform::Ios, Channel::DeveloperId) => {
             bail!("iOS does not support the `developer-id` channel; use `app-store`, `adhoc`, or `development`")
         }
@@ -104,12 +115,12 @@ pub fn build_for_deploy(
     config: &Config,
     platform: Platform,
     ctx: &SigningContext<'_>,
-    project_manifest: &crate::manifest::ProjectManifest,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
     project_manifest.run_pre_build(root, platform, Some(Channel::Development))?;
     match platform {
-        Platform::Ios => build_ios_development(root, config, ctx),
-        Platform::MacOs => build_macos_development(root, config, ctx),
+        Platform::Ios => build_ios_development(root, config, ctx, project_manifest),
+        Platform::MacOs => build_macos_development(root, config, ctx, project_manifest),
     }
 }
 
@@ -781,8 +792,10 @@ fn ship_nsh_developer_id(
     keychain: Option<&Path>,
     profiles: &[VaultProfile],
     asc_key: Option<&AscKeyCreds>,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
     let nsh = config.nsh()?;
+    let macos_assets = project_manifest.resolved_assets(Platform::MacOs)?;
     let out_dir = root.join("target/apple-ship");
     let nsh_out = out_dir.join("nsh-out");
     let updater_dir = out_dir.join(NSH_UPDATER_DIR);
@@ -812,8 +825,54 @@ fn ship_nsh_developer_id(
         if plist_path.is_file() {
             stamp::write_plist_versions(&plist_path, &config.version, config.build)?;
         }
+        let embedded = assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
         let entitlements = entitlements_path(root, &out_dir, nsh.entitlements.as_deref())?;
+        assets::sign_embedded_assets(
+            &embedded,
+            &identity,
+            Some(&entitlements),
+            true,
+            false,
+            keychain,
+        )?;
         sign_macos_app_bundle(&app, &identity, &entitlements, keychain)?;
+        if !embedded.is_empty() {
+            macos::codesign_verify_deep(&app)?;
+        }
+    } else if !macos_assets.is_empty() {
+        let embedded = assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("apple-ship-ent-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&tmp_dir)?;
+        let sign_res = (|| -> Result<()> {
+            let app_ent_map = nsh_macos_app_entitlements(root);
+            let app_ent_file = tmp_dir.join("app.entitlements");
+            write_nsh_entitlements_plist(
+                app_ent_map.as_ref(),
+                profiles.first().map(|p| p.profile_path.as_path()),
+                &config.team_id,
+                &config.bundle_id,
+                false,
+                &app_ent_file,
+            )?;
+            assets::sign_embedded_assets(
+                &embedded,
+                &identity,
+                Some(&app_ent_file),
+                true,
+                false,
+                keychain,
+            )?;
+            codesign_path_with_keychain(&identity, &app, Some(&app_ent_file), true, keychain)?;
+            macos::codesign_verify_deep(&app)?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        sign_res?;
     }
 
     let dmg = out_dir.join(format!("{}.dmg", config.product_name));
@@ -965,8 +1024,10 @@ fn ship_gpui_developer_id(
     explicit_identity: Option<&str>,
     keychain: Option<&Path>,
     asc_key: Option<&AscKeyCreds>,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
     let gpui = config.gpui()?;
+    let macos_assets = project_manifest.resolved_assets(Platform::MacOs)?;
     let bin_path = build_gpui(root, config)?;
 
     let out_dir = root.join("target/apple-ship");
@@ -978,7 +1039,16 @@ fn ship_gpui_developer_id(
         Some(id) => id.to_string(),
         None => find_identity(Channel::DeveloperId, &config.team_id)?,
     };
+    let embedded = assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
     let entitlements = entitlements_path(root, &out_dir, gpui.entitlements.as_deref())?;
+    assets::sign_embedded_assets(
+        &embedded,
+        &identity,
+        Some(&entitlements),
+        true,
+        false,
+        keychain,
+    )?;
     codesign_path_with_keychain(
         &identity,
         &app.join("Contents/MacOS").join(&executable),
@@ -987,6 +1057,9 @@ fn ship_gpui_developer_id(
         keychain,
     )?;
     codesign_path_with_keychain(&identity, &app, Some(&entitlements), true, keychain)?;
+    if !embedded.is_empty() {
+        macos::codesign_verify_deep(&app)?;
+    }
 
     let dmg = out_dir.join(format!("{}.dmg", config.product_name));
     create_dmg(&app, &dmg, &config.product_name)?;
@@ -1003,8 +1076,10 @@ fn ship_native_developer_id(
     keychain: Option<&Path>,
     profiles: &[VaultProfile],
     asc_key: Option<&AscKeyCreds>,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
     let native = config.native()?;
+    let macos_assets = project_manifest.resolved_assets(Platform::MacOs)?;
     ensure_xcode_project(root, native)?;
     if !profiles.is_empty() {
         install_all_profiles_for_xcode(profiles, Platform::MacOs)?;
@@ -1104,21 +1179,33 @@ fn ship_native_developer_id(
     }
 
     let app = find_ext_direct(&export_dir, "app")?;
-    let out_dir = root.join("target/apple-ship");
-    fs::create_dir_all(&out_dir)?;
-    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
-    create_dmg(&app, &dmg, &config.product_name)?;
     let identity = match explicit_identity {
         Some(id) => id.to_string(),
         None => find_identity(Channel::DeveloperId, &config.team_id)?,
     };
+    if !macos_assets.is_empty() {
+        let embedded = assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
+        assets::sign_embedded_assets(&embedded, &identity, None, true, false, keychain)?;
+        macos::codesign_path_preserve_entitlements(&identity, &app, true, keychain)?;
+        macos::codesign_verify_deep(&app)?;
+    }
+    let out_dir = root.join("target/apple-ship");
+    fs::create_dir_all(&out_dir)?;
+    let dmg = out_dir.join(format!("{}.dmg", config.product_name));
+    create_dmg(&app, &dmg, &config.product_name)?;
     codesign_path_with_keychain(&identity, &dmg, None, false, keychain)?;
     notarize_dmg(&dmg, &config.team_id, asc_key)?;
     staple(&dmg)?;
     Ok(dmg)
 }
 
-fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) -> Result<PathBuf> {
+fn ship_macos_app_store(
+    root: &Path,
+    config: &Config,
+    ctx: &SigningContext<'_>,
+    project_manifest: &ProjectManifest,
+) -> Result<PathBuf> {
+    let macos_assets = project_manifest.resolved_assets(Platform::MacOs)?;
     let profile = ctx
         .primary_profile()
         .context("Mac App Store build requires a MAC_APP_STORE provisioning profile")?;
@@ -1135,7 +1222,7 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
     match config.kind {
         Kind::Nsh => {
             let has_macos_exts = !nsh_macos_extensions(root).is_empty();
-            if !has_macos_exts {
+            if !has_macos_exts && macos_assets.is_empty() {
                 pre_embed_macos_nsh_extension_profiles(root, &ctx.profiles)?;
                 let mut cmd = build_cmd("nsh");
                 cmd.args(["package", "--target", "macos", "--format", "pkg", "--out"])
@@ -1196,6 +1283,15 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
             }
 
             let app = find_ext_recursive(&out_dir, "app")?;
+            let embedded = assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
+            assets::sign_embedded_assets(
+                &embedded,
+                &ctx.app_identity,
+                None,
+                true,
+                true,
+                Some(ctx.keychain.path()),
+            )?;
             resign_macos_nsh_app_and_extensions(&app, root, config, ctx, true)?;
 
             let pkg = out_dir.join(format!("{}.pkg", config.product_name));
@@ -1224,13 +1320,25 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
                 app.join("Contents/embedded.provisionprofile"),
             )?;
 
+            let embedded = assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
             let entitlements = app_store_entitlements_path(root, &out_dir, config)?;
+            assets::sign_embedded_assets(
+                &embedded,
+                &ctx.app_identity,
+                Some(&entitlements),
+                true,
+                true,
+                Some(ctx.keychain.path()),
+            )?;
             sign_macos_app_bundle(
                 &app,
                 &ctx.app_identity,
                 &entitlements,
                 Some(ctx.keychain.path()),
             )?;
+            if !embedded.is_empty() {
+                macos::codesign_verify_deep(&app)?;
+            }
 
             let pkg = out_dir.join(format!("{}.pkg", config.product_name));
             macos::run(
@@ -1249,6 +1357,11 @@ fn ship_macos_app_store(root: &Path, config: &Config, ctx: &SigningContext<'_>) 
             Ok(pkg)
         }
         Kind::Native => {
+            if !macos_assets.is_empty() {
+                bail!(
+                    "apple-ship.toml [assets] is not supported for kind = native Mac App Store exports (Xcode exports directly to .pkg); use Xcode Copy Files build phases instead"
+                );
+            }
             let native = config.native()?;
             ensure_xcode_project(root, native)?;
             install_all_profiles_for_xcode(&ctx.profiles, Platform::MacOs)?;
@@ -1343,7 +1456,9 @@ fn ship_ios_distribution(
     config: &Config,
     channel: Channel,
     ctx: &SigningContext<'_>,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
+    let ios_assets = project_manifest.resolved_assets(Platform::Ios)?;
     let profile = ctx
         .primary_profile()
         .context("iOS distribution build requires a provisioning profile")?;
@@ -1355,6 +1470,9 @@ fn ship_ios_distribution(
 
     match config.kind {
         Kind::Nsh => {
+            if !ios_assets.is_empty() {
+                bail!("apple-ship.toml [assets] is not yet supported for iOS .ipa packages");
+            }
             prepare_nsh_ios_extension_plists(root, config)?;
             let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "ios", "--out"])
@@ -1381,6 +1499,9 @@ fn ship_ios_distribution(
             find_ext_recursive(&out_dir, "ipa")
         }
         Kind::Native => {
+            if !ios_assets.is_empty() {
+                bail!("apple-ship.toml [assets] is not yet supported for iOS .ipa packages");
+            }
             let native = config.native()?;
             ensure_xcode_project(root, native)?;
             install_all_profiles_for_xcode(&ctx.profiles, Platform::Ios)?;
@@ -1484,7 +1605,9 @@ fn build_ios_development(
     root: &Path,
     config: &Config,
     ctx: &SigningContext<'_>,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
+    let ios_assets = project_manifest.resolved_assets(Platform::Ios)?;
     let profile = ctx
         .primary_profile()
         .context("iOS device deployment requires an IOS_APP_DEVELOPMENT provisioning profile")?;
@@ -1496,6 +1619,9 @@ fn build_ios_development(
 
     match config.kind {
         Kind::Nsh => {
+            if !ios_assets.is_empty() {
+                bail!("apple-ship.toml [assets] is not yet supported for iOS .ipa packages");
+            }
             prepare_nsh_ios_extension_plists(root, config)?;
             let mut cmd = build_cmd("nsh");
             cmd.args(["package", "--target", "ios", "--out"])
@@ -1547,7 +1673,25 @@ fn build_ios_development(
             if !status.success() {
                 bail!("xcodebuild build (iOS Debug) failed");
             }
-            find_ext_recursive(&derived.join("Build/Products/Debug-iphoneos"), "app")
+            let app = find_ext_recursive(&derived.join("Build/Products/Debug-iphoneos"), "app")?;
+            if !ios_assets.is_empty() {
+                let embedded = assets::embed_bundle_assets(&app, root, Platform::Ios, &ios_assets)?;
+                assets::sign_embedded_assets(
+                    &embedded,
+                    &ctx.app_identity,
+                    None,
+                    false,
+                    false,
+                    Some(ctx.keychain.path()),
+                )?;
+                macos::codesign_path_preserve_entitlements(
+                    &ctx.app_identity,
+                    &app,
+                    false,
+                    Some(ctx.keychain.path()),
+                )?;
+            }
+            Ok(app)
         }
         Kind::Gpui => bail!("GPUI projects do not support iOS deployment"),
     }
@@ -1557,7 +1701,9 @@ fn build_macos_development(
     root: &Path,
     config: &Config,
     ctx: &SigningContext<'_>,
+    project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
+    let macos_assets = project_manifest.resolved_assets(Platform::MacOs)?;
     let out_dir = root.join("target/apple-ship/macos-dev");
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
@@ -1570,37 +1716,121 @@ fn build_macos_development(
             let bin_path = build_gpui(root, config)?;
             let app = out_dir.join(format!("{}.app", config.product_name));
             let _exec = assemble_gpui_app(root, config, &bin_path, &app)?;
+            let embedded = assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
             let entitlements = entitlements_path(root, &out_dir, gpui.entitlements.as_deref())?;
+            assets::sign_embedded_assets(
+                &embedded,
+                &ctx.app_identity,
+                Some(&entitlements),
+                true,
+                false,
+                Some(ctx.keychain.path()),
+            )?;
             sign_macos_app_bundle(
                 &app,
                 &ctx.app_identity,
                 &entitlements,
                 Some(ctx.keychain.path()),
             )?;
+            if !embedded.is_empty() {
+                macos::codesign_verify_deep(&app)?;
+            }
             Ok(app)
         }
         Kind::Nsh => {
-            pre_embed_macos_nsh_extension_profiles(root, &ctx.profiles)?;
-            let mut cmd = build_cmd("nsh");
-            cmd.args(["package", "--target", "macos", "--out"])
-                .arg(&out_dir)
-                .arg("--sign")
-                .arg(&ctx.app_identity);
-            if let Some(primary) = ctx.primary_profile() {
-                cmd.arg("--profile").arg(&primary.profile_path);
-            }
-            let status = cmd
-                .current_dir(root)
-                .status()
-                .context("nsh package --target macos")?;
-            if !status.success() {
-                bail!("nsh package --target macos failed");
-            }
-            let app = find_ext_recursive(&out_dir, "app")?;
-            if !nsh_macos_extensions(root).is_empty() && !ctx.profiles.is_empty() {
+            if macos_assets.is_empty() {
+                pre_embed_macos_nsh_extension_profiles(root, &ctx.profiles)?;
+                let mut cmd = build_cmd("nsh");
+                cmd.args(["package", "--target", "macos", "--out"])
+                    .arg(&out_dir)
+                    .arg("--sign")
+                    .arg(&ctx.app_identity);
+                if let Some(primary) = ctx.primary_profile() {
+                    cmd.arg("--profile").arg(&primary.profile_path);
+                }
+                let status = cmd
+                    .current_dir(root)
+                    .status()
+                    .context("nsh package --target macos")?;
+                if !status.success() {
+                    bail!("nsh package --target macos failed");
+                }
+                let app = find_ext_recursive(&out_dir, "app")?;
+                if !nsh_macos_extensions(root).is_empty() && !ctx.profiles.is_empty() {
+                    resign_macos_nsh_app_and_extensions(&app, root, config, ctx, false)?;
+                }
+                Ok(app)
+            } else if ctx.profiles.is_empty() {
+                build_nsh_macos(root, &out_dir, None, &[])?;
+                let app = find_ext_recursive(&out_dir, "app")?;
+                let embedded =
+                    assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
+                let generated_ent = executable_name(&app.join("Contents/Info.plist"))
+                    .ok()
+                    .map(|exe| out_dir.join(format!("{exe}.entitlements")))
+                    .filter(|p| p.is_file());
+                let entitlements = match generated_ent {
+                    Some(path) => path,
+                    None => entitlements_path(root, &out_dir, config.nsh()?.entitlements.as_deref())?,
+                };
+                assets::sign_embedded_assets(
+                    &embedded,
+                    &ctx.app_identity,
+                    Some(&entitlements),
+                    true,
+                    false,
+                    Some(ctx.keychain.path()),
+                )?;
+                sign_macos_app_bundle(
+                    &app,
+                    &ctx.app_identity,
+                    &entitlements,
+                    Some(ctx.keychain.path()),
+                )?;
+                macos::codesign_verify_deep(&app)?;
+                Ok(app)
+            } else {
+                build_nsh_macos(root, &out_dir, Some(&ctx.app_identity), &ctx.profiles)?;
+                let app = find_ext_recursive(&out_dir, "app")?;
+                let embedded =
+                    assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_dir = std::env::temp_dir()
+                    .join(format!("apple-ship-ent-{}-{nonce}", std::process::id()));
+                fs::create_dir_all(&tmp_dir)?;
+                let sign_res = (|| -> Result<()> {
+                    let app_ent_file = if let Some(app_ent_map) = nsh_macos_app_entitlements(root) {
+                        let path = tmp_dir.join("app.entitlements");
+                        write_nsh_entitlements_plist(
+                            Some(&app_ent_map),
+                            ctx.primary_profile().map(|p| p.profile_path.as_path()),
+                            ctx.team_id,
+                            &config.bundle_id,
+                            false,
+                            &path,
+                        )?;
+                        Some(path)
+                    } else {
+                        None
+                    };
+                    assets::sign_embedded_assets(
+                        &embedded,
+                        &ctx.app_identity,
+                        app_ent_file.as_deref(),
+                        true,
+                        false,
+                        Some(ctx.keychain.path()),
+                    )?;
+                    Ok(())
+                })();
+                let _ = fs::remove_dir_all(&tmp_dir);
+                sign_res?;
                 resign_macos_nsh_app_and_extensions(&app, root, config, ctx, false)?;
+                Ok(app)
             }
-            Ok(app)
         }
         Kind::Native => {
             let native = config.native()?;
@@ -1631,7 +1861,26 @@ fn build_macos_development(
             if !status.success() {
                 bail!("xcodebuild build (macOS Debug) failed");
             }
-            find_ext_recursive(&derived.join("Build/Products/Debug"), "app")
+            let app = find_ext_recursive(&derived.join("Build/Products/Debug"), "app")?;
+            if !macos_assets.is_empty() {
+                let embedded =
+                    assets::embed_bundle_assets(&app, root, Platform::MacOs, &macos_assets)?;
+                assets::sign_embedded_assets(
+                    &embedded,
+                    &ctx.app_identity,
+                    None,
+                    false,
+                    false,
+                    Some(ctx.keychain.path()),
+                )?;
+                macos::codesign_path_preserve_entitlements(
+                    &ctx.app_identity,
+                    &app,
+                    false,
+                    Some(ctx.keychain.path()),
+                )?;
+            }
+            Ok(app)
         }
     }
 }

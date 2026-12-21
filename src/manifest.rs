@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -15,6 +16,8 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
+    pub assets: AssetsConfig,
+    #[serde(default)]
     pub capabilities: CapabilitiesConfig,
     #[serde(default)]
     pub extensions: Vec<ExtensionConfig>,
@@ -26,6 +29,40 @@ pub struct ProjectManifest {
     nsh_macos: NshPlatformCapabilities,
     #[serde(skip)]
     nsh_ios: NshPlatformCapabilities,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsConfig {
+    #[serde(default, alias = "all", alias = "common")]
+    pub paths: Vec<AssetEntry>,
+    #[serde(default)]
+    pub macos: Vec<AssetEntry>,
+    #[serde(default)]
+    pub ios: Vec<AssetEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AssetEntry {
+    Path(String),
+    Detailed(AssetMapping),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetMapping {
+    #[serde(alias = "from", alias = "path")]
+    pub src: String,
+    #[serde(default, alias = "to")]
+    pub dest: Option<String>,
+    #[serde(default)]
+    pub entitlements: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedAsset {
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    pub entitlements: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -187,7 +224,80 @@ impl ProjectManifest {
                 manifest.nsh_ios = ios_caps;
             }
         }
+        manifest.resolved_assets(Platform::MacOs)?;
+        manifest.resolved_assets(Platform::Ios)?;
         Ok(manifest)
+    }
+
+    #[allow(dead_code)]
+    pub fn has_assets(&self, platform: Platform) -> bool {
+        if !self.assets.paths.is_empty() {
+            return true;
+        }
+        match platform {
+            Platform::MacOs => !self.assets.macos.is_empty(),
+            Platform::Ios => !self.assets.ios.is_empty(),
+        }
+    }
+
+    pub fn resolved_assets(&self, platform: Platform) -> Result<Vec<ResolvedAsset>> {
+        let platform_entries = match platform {
+            Platform::MacOs => &self.assets.macos,
+            Platform::Ios => &self.assets.ios,
+        };
+        let mut resolved = Vec::with_capacity(self.assets.paths.len() + platform_entries.len());
+        let mut seen_dests = HashSet::new();
+
+        for entry in self.assets.paths.iter().chain(platform_entries.iter()) {
+            let (raw_src, raw_dest, raw_entitlements) = match entry {
+                AssetEntry::Path(s) => (s.as_str(), None, None),
+                AssetEntry::Detailed(m) => {
+                    (m.src.as_str(), m.dest.as_deref(), m.entitlements.as_deref())
+                }
+            };
+            let src_trimmed = raw_src.trim();
+            if src_trimmed.is_empty() {
+                bail!("invalid {MANIFEST_FILE} [assets] entry: `src` must not be empty");
+            }
+            let dest_input = match raw_dest {
+                Some(d) => {
+                    let trimmed = d.trim();
+                    if trimmed.is_empty() {
+                        bail!(
+                            "invalid {MANIFEST_FILE} [assets] entry for `{src_trimmed}`: `dest` must not be empty"
+                        );
+                    }
+                    trimmed
+                }
+                None => src_trimmed,
+            };
+            let dest = normalize_asset_dest(dest_input, src_trimmed)?;
+            if !seen_dests.insert(dest.clone()) {
+                bail!(
+                    "duplicate {MANIFEST_FILE} [assets] destination `{}` for platform {platform}",
+                    dest.display()
+                );
+            }
+            let entitlements = match raw_entitlements {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        bail!(
+                            "invalid {MANIFEST_FILE} [assets] entry for `{src_trimmed}`: `entitlements` must not be empty"
+                        );
+                    }
+                    Some(PathBuf::from(trimmed))
+                }
+                None => None,
+            };
+            resolved.push(ResolvedAsset {
+                src: PathBuf::from(src_trimmed),
+                dest,
+                entitlements,
+            });
+        }
+
+        Ok(resolved)
     }
 
     pub fn pre_build_commands(&self, platform: Platform) -> Vec<&str> {
@@ -317,6 +427,27 @@ impl ProjectManifest {
         }
         Ok(())
     }
+}
+
+fn normalize_asset_dest(raw_dest: &str, src_label: &str) -> Result<PathBuf> {
+    let mut cleaned = PathBuf::new();
+    for component in Path::new(raw_dest).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(seg) => cleaned.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the bundle resources directory"
+                );
+            }
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        bail!(
+            "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the bundle resources directory"
+        );
+    }
+    Ok(cleaned)
 }
 
 fn infer_nsh_platform_capabilities(
@@ -733,5 +864,138 @@ name = "Widget"
         let m = ProjectManifest::load(dir.path()).unwrap();
         m.validate_channel(dir.path(), Platform::MacOs, Channel::DeveloperId)
             .unwrap();
+    }
+
+    #[test]
+    fn parses_assets_shorthand_mappings_aliases_and_platform_merging() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"
+[assets]
+paths = [
+  "./shared/data.json",
+  { from = "shared/tool", to = "bin/tool", entitlements = "packaging/tool.entitlements" },
+]
+macos = [
+  { src = "engines/bin/tensamo-tensa-host", dest = "engines/tensamo-tensa-host" },
+  { path = "engines/splash-bundle", to = "engines/splash" },
+]
+ios = [
+  "models/tiny.bin",
+]
+"#,
+        )
+        .unwrap();
+
+        let m = ProjectManifest::load(dir.path()).unwrap();
+        assert!(m.has_assets(Platform::MacOs));
+        assert!(m.has_assets(Platform::Ios));
+
+        let mac = m.resolved_assets(Platform::MacOs).unwrap();
+        assert_eq!(
+            mac,
+            vec![
+                ResolvedAsset {
+                    src: PathBuf::from("./shared/data.json"),
+                    dest: PathBuf::from("shared/data.json"),
+                    entitlements: None,
+                },
+                ResolvedAsset {
+                    src: PathBuf::from("shared/tool"),
+                    dest: PathBuf::from("bin/tool"),
+                    entitlements: Some(PathBuf::from("packaging/tool.entitlements")),
+                },
+                ResolvedAsset {
+                    src: PathBuf::from("engines/bin/tensamo-tensa-host"),
+                    dest: PathBuf::from("engines/tensamo-tensa-host"),
+                    entitlements: None,
+                },
+                ResolvedAsset {
+                    src: PathBuf::from("engines/splash-bundle"),
+                    dest: PathBuf::from("engines/splash"),
+                    entitlements: None,
+                },
+            ]
+        );
+
+        let ios = m.resolved_assets(Platform::Ios).unwrap();
+        assert_eq!(
+            ios,
+            vec![
+                ResolvedAsset {
+                    src: PathBuf::from("./shared/data.json"),
+                    dest: PathBuf::from("shared/data.json"),
+                    entitlements: None,
+                },
+                ResolvedAsset {
+                    src: PathBuf::from("shared/tool"),
+                    dest: PathBuf::from("bin/tool"),
+                    entitlements: Some(PathBuf::from("packaging/tool.entitlements")),
+                },
+                ResolvedAsset {
+                    src: PathBuf::from("models/tiny.bin"),
+                    dest: PathBuf::from("models/tiny.bin"),
+                    entitlements: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_asset_entries() {
+        let cases = [
+            (
+                "[assets]\nmacos = [\"\"]\n",
+                "must not be empty",
+            ),
+            (
+                "[assets]\nmacos = [{ src = \"foo\", dest = \"../escape\" }]\n",
+                "clean relative path",
+            ),
+            (
+                "[assets]\nmacos = [{ src = \"foo\", dest = \"/abs/path\" }]\n",
+                "clean relative path",
+            ),
+            (
+                "[assets]\nmacos = [{ src = \"foo\", dest = \"./\" }]\n",
+                "clean relative path",
+            ),
+            (
+                "[assets]\npaths = [{ src = \"a\", dest = \"same/path\" }]\nmacos = [{ src = \"b\", dest = \"./same/path\" }]\n",
+                "duplicate",
+            ),
+            (
+                "[assets]\nmacos = [{ src = \"a\", entitlements = \"   \" }]\n",
+                "entitlements",
+            ),
+        ];
+
+        for (toml_str, needle) in cases {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join(MANIFEST_FILE), toml_str).unwrap();
+            let err = ProjectManifest::load(dir.path()).unwrap_err().to_string();
+            assert!(
+                err.contains(needle),
+                "expected error containing `{needle}` for:\n{toml_str}\ngot: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_succeeds_even_when_asset_src_does_not_exist_yet() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"
+[assets]
+macos = [
+  { src = "generated/not-built-yet", dest = "engines/host" },
+]
+"#,
+        )
+        .unwrap();
+        let m = ProjectManifest::load(dir.path()).unwrap();
+        assert_eq!(m.resolved_assets(Platform::MacOs).unwrap().len(), 1);
     }
 }

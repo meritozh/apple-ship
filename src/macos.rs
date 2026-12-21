@@ -189,25 +189,103 @@ pub fn codesign_path_with_keychain(
     Ok(())
 }
 
-pub fn create_dmg(app: &Path, dmg: &Path, volume_name: &str) -> Result<()> {
-    if dmg.exists() {
-        fs::remove_file(dmg)?;
+pub fn codesign_paths_with_keychain(
+    identity: &str,
+    paths: &[PathBuf],
+    entitlements: Option<&Path>,
+    hardened: bool,
+    keychain: Option<&Path>,
+) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
     }
+    for chunk in paths.chunks(32) {
+        let mut args = vec![
+            "--force".to_string(),
+            "--sign".to_string(),
+            identity.to_string(),
+            "--timestamp".to_string(),
+        ];
+        if let Some(kc) = keychain {
+            args.push("--keychain".into());
+            args.push(kc.to_string_lossy().into_owned());
+        }
+        if hardened {
+            args.push("--options".into());
+            args.push("runtime".into());
+        }
+        if let Some(ent) = entitlements {
+            args.push("--entitlements".into());
+            args.push(ent.to_string_lossy().into_owned());
+        }
+        for p in chunk {
+            args.push(p.to_string_lossy().into_owned());
+        }
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run("codesign", &args_ref)?;
+
+        let mut verify_args = vec!["--verify".to_string(), "--strict".to_string()];
+        for p in chunk {
+            verify_args.push(p.to_string_lossy().into_owned());
+        }
+        let verify_ref: Vec<&str> = verify_args.iter().map(|s| s.as_str()).collect();
+        run("codesign", &verify_ref)?;
+    }
+    Ok(())
+}
+
+pub fn codesign_path_preserve_entitlements(
+    identity: &str,
+    path: &Path,
+    hardened: bool,
+    keychain: Option<&Path>,
+) -> Result<()> {
+    let mut args = vec![
+        "--force".to_string(),
+        "--sign".to_string(),
+        identity.to_string(),
+        "--timestamp".to_string(),
+        "--preserve-metadata=entitlements".to_string(),
+    ];
+    if let Some(kc) = keychain {
+        args.push("--keychain".into());
+        args.push(kc.to_string_lossy().into_owned());
+    }
+    if hardened {
+        args.push("--options".into());
+        args.push("runtime".into());
+    }
+    args.push(path.to_string_lossy().into_owned());
+    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run("codesign", &args_ref)?;
     run(
-        "hdiutil",
+        "codesign",
         &[
-            "create",
-            "-volname",
-            volume_name,
-            "-srcfolder",
-            &app.to_string_lossy(),
-            "-ov",
-            "-format",
-            "UDZO",
-            &dmg.to_string_lossy(),
+            "--verify",
+            "--strict",
+            "--verbose=2",
+            &path.to_string_lossy(),
         ],
     )?;
     Ok(())
+}
+
+pub fn codesign_verify_deep(path: &Path) -> Result<()> {
+    run(
+        "codesign",
+        &[
+            "--verify",
+            "--deep",
+            "--strict",
+            "--verbose=2",
+            &path.to_string_lossy(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn create_dmg(app: &Path, dmg: &Path, volume_name: &str) -> Result<()> {
+    crate::dmg::create_dmg(app, dmg, volume_name)
 }
 
 pub fn notarize(dmg: &Path, team_id: &str) -> Result<()> {

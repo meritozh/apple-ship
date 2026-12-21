@@ -1,5 +1,6 @@
 mod account;
 mod asc;
+mod assets;
 mod bundle;
 mod cert;
 mod cli;
@@ -7,6 +8,7 @@ mod commands;
 mod config;
 mod detect;
 mod device;
+mod dmg;
 mod github;
 mod macos;
 mod manifest;
