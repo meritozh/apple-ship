@@ -13,15 +13,21 @@ use crate::policy::{self, Channel, Kind, Platform};
 use crate::vault::Vault;
 
 pub fn run(
-    platform: Platform,
+    platforms: Vec<Platform>,
     channel: Channel,
     kind: Option<Kind>,
     upload: bool,
     explicit_dir: Option<&std::path::Path>,
 ) -> Result<()> {
     macos::require_github_actions()?;
-    if !policy::ci_supports(platform, channel) {
-        bail!("apple-ship ci does not support platform={platform} channel={channel}");
+    let platforms = policy::normalize_platforms(platforms);
+    if platforms.is_empty() {
+        bail!("at least one --platform must be specified");
+    }
+    for &platform in &platforms {
+        if !policy::ci_supports(platform, channel) {
+            bail!("apple-ship ci does not support platform={platform} channel={channel}");
+        }
     }
 
     let cwd = env::current_dir()?;
@@ -46,10 +52,10 @@ pub fn run(
         }
         println!("vault     cloning private vault...");
         let vault = Vault::open_with_ssh_key(&vault_repo, &vault_dir, &vault_key)?;
-        let artifact = ship::ship_with_vault(
+        let shipped = ship::ship_many_with_vault(
             &root,
             &vault,
-            platform,
+            &platforms,
             channel,
             kind,
             false,
@@ -59,21 +65,31 @@ pub fn run(
             Some(&vault_dir),
         )?;
         let _ = fs::remove_dir_all(&vault_dir);
-        let release_files: Vec<String> = bundle::release_files_for(&artifact)
-            .into_iter()
+        let artifact_paths: Vec<String> = shipped
+            .iter()
+            .map(|(_, p)| p.to_string_lossy().into_owned())
+            .collect();
+        let release_files: Vec<String> = shipped
+            .iter()
+            .flat_map(|(_, artifact)| bundle::release_files_for(artifact))
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        macos::write_github_output("artifact", &artifact.to_string_lossy())?;
+        if artifact_paths.len() == 1 {
+            macos::write_github_output("artifact", &artifact_paths[0])?;
+        } else {
+            macos::write_github_output_multiline("artifact", &artifact_paths)?;
+        }
         macos::write_github_output_multiline("release_files", &release_files)?;
         macos::write_github_output("channel", channel.as_str())?;
-        macos::write_github_output("platform", platform.as_str())?;
+        macos::write_github_output("platform", &policy::format_platforms(&platforms))?;
         return Ok(());
     }
 
     // Legacy non-vault fallback (macOS Developer ID with APPLE_CERTIFICATE secrets).
-    if platform != Platform::MacOs || channel != Channel::DeveloperId {
+    if platforms != [Platform::MacOs] || channel != Channel::DeveloperId {
+        let platform_csv = policy::format_platforms(&platforms);
         bail!(
-            "APPLE_VAULT_REPO and APPLE_VAULT_KEY secrets are required for {platform} {channel}. Re-run `apple-ship setup --platform {platform} --channel {channel}`."
+            "APPLE_VAULT_REPO and APPLE_VAULT_KEY secrets are required for {platform_csv} {channel}. Re-run `apple-ship setup --platform {platform_csv} --channel {channel}`."
         );
     }
 
@@ -102,7 +118,7 @@ pub fn run(
     macos::write_github_output("artifact", &artifact.to_string_lossy())?;
     macos::write_github_output_multiline("release_files", &release_files)?;
     macos::write_github_output("channel", channel.as_str())?;
-    macos::write_github_output("platform", platform.as_str())?;
+    macos::write_github_output("platform", Platform::MacOs.as_str())?;
     println!("artifact  {}", artifact.display());
     Ok(())
 }

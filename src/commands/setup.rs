@@ -40,7 +40,7 @@ const LEGACY_APPLE_SECRETS: &[&str] = &[
 pub struct Options {
     pub account: Option<String>,
     pub dir: Option<PathBuf>,
-    pub platform: Platform,
+    pub platforms: Vec<Platform>,
     pub channel: Channel,
     pub cert: Option<PathBuf>,
     pub vault_key: Option<PathBuf>,
@@ -54,6 +54,19 @@ pub struct Options {
 }
 
 pub fn run(opts: Options) -> Result<()> {
+    let platforms = policy::normalize_platforms(opts.platforms.clone());
+    if platforms.is_empty() {
+        bail!("at least one --platform must be specified");
+    }
+    for &platform in &platforms {
+        if !policy::ci_supports(platform, opts.channel) {
+            bail!(
+                "apple-ship setup does not support platform={platform} channel={}",
+                opts.channel
+            );
+        }
+    }
+
     github::require_auth()?;
     let repo = github::current_repo()?;
     let cwd = env::current_dir()?;
@@ -62,6 +75,10 @@ pub fn run(opts: Options) -> Result<()> {
         Some(k) => k,
         None => detect::detect_kind(&layout.app_dir)?,
     };
+    let project_manifest = crate::manifest::ProjectManifest::load(&layout.app_dir)?;
+    for &platform in &platforms {
+        project_manifest.validate_channel(&layout.app_dir, platform, opts.channel)?;
+    }
     if let Some(rel) = &layout.app_rel {
         println!("app       {rel} (kind={kind})");
     }
@@ -71,7 +88,7 @@ pub fn run(opts: Options) -> Result<()> {
             &layout,
             &repo.name_with_owner,
             kind,
-            opts.platform,
+            &platforms,
             opts.channel,
             cert_arg,
             opts.password_stdin,
@@ -81,13 +98,22 @@ pub fn run(opts: Options) -> Result<()> {
         );
     }
 
-    run_vault_setup(&layout, &repo.name_with_owner, kind, &opts)
+    run_vault_setup(
+        &layout,
+        &repo.name_with_owner,
+        kind,
+        &platforms,
+        &project_manifest,
+        &opts,
+    )
 }
 
 fn run_vault_setup(
     layout: &config::RepoLayout,
     repo: &str,
     kind: Kind,
+    platforms: &[Platform],
+    project_manifest: &crate::manifest::ProjectManifest,
     opts: &Options,
 ) -> Result<()> {
     let (acc_name, vault) = account::open_vault(opts.account.as_deref())?;
@@ -95,8 +121,8 @@ fn run_vault_setup(
     let asc_client = vault.asc_client()?;
     let resolved = detect::resolve_config(&layout.app_dir, kind, &manifest.team_id)?;
 
-    // 1. Sync required certificates into Vault.
-    for role in policy::required_cert_roles(opts.platform, opts.channel) {
+    // 1. Sync required certificates into Vault (deduplicated across all platforms).
+    for role in policy::required_cert_roles_for_platforms(platforms, opts.channel) {
         let synced = cmd_cert::ensure_cert_in_vault(&vault, &asc_client, role, opts.create_cert)?;
         println!(
             "cert      {:<26} serial={}  ok",
@@ -105,21 +131,22 @@ fn run_vault_setup(
     }
 
     // 2. Sync required provisioning profile(s) into Vault (main app + extensions, including MAC_APP_DIRECT if needed).
-    let project_manifest = crate::manifest::ProjectManifest::load(&layout.app_dir)?;
-    for prof in cmd_profile::ensure_all_profiles_in_vault(
-        &vault,
-        &asc_client,
-        opts.platform,
-        opts.channel,
-        &resolved,
-        &project_manifest,
-        opts.create_cert,
-        false,
-    )? {
-        println!(
-            "profile   {:<6} {:<12} {}  uuid={}  ok",
-            prof.meta.platform, prof.meta.channel, prof.meta.bundle_id, prof.meta.uuid
-        );
+    for &platform in platforms {
+        for prof in cmd_profile::ensure_all_profiles_in_vault(
+            &vault,
+            &asc_client,
+            platform,
+            opts.channel,
+            &resolved,
+            project_manifest,
+            opts.create_cert,
+            false,
+        )? {
+            println!(
+                "profile   {:<6} {:<12} {}  uuid={}  ok",
+                prof.meta.platform, prof.meta.channel, prof.meta.bundle_id, prof.meta.uuid
+            );
+        }
     }
 
     // 3. Prepare read-only SSH deploy key for Vault Mode A.
@@ -146,28 +173,34 @@ fn run_vault_setup(
     // 5. Remove legacy APPLE_* secrets from the `release` environment (and repo level with --clean).
     cleanup_legacy_secrets(repo, opts.clean)?;
 
-    if opts.platform == Platform::MacOs && opts.channel == Channel::AppStore && kind != Kind::Native
-    {
-        write_app_store_entitlements(&layout.app_dir, &manifest.team_id, &resolved.bundle_id)?;
-    }
+    let mut wf_files = Vec::with_capacity(platforms.len());
+    for &platform in platforms {
+        if platform == Platform::MacOs && opts.channel == Channel::AppStore && kind != Kind::Native
+        {
+            write_app_store_entitlements(&layout.app_dir, &manifest.team_id, &resolved.bundle_id)?;
+        }
 
-    let wf_file = write_workflow(
-        &layout.repo_root,
-        opts.platform,
-        kind,
-        opts.channel,
-        layout.app_rel.as_deref(),
-        opts.clean,
-    )?;
+        let wf_file = write_workflow(
+            &layout.repo_root,
+            platform,
+            kind,
+            opts.channel,
+            layout.app_rel.as_deref(),
+            opts.clean,
+        )?;
+        wf_files.push(wf_file);
+    }
 
     // 6. Detect (and with --clean, remove) stale legacy Apple shipping workflows.
     cleanup_stale_workflows(&layout.repo_root, opts.clean)?;
 
+    let wf_summary = wf_files.join(", ");
+    let platform_summary = policy::format_platforms(platforms);
     println!(
-        "ok        {wf_file} configured for {} {} ({repo}, kind={kind}, account={acc_name})",
-        opts.platform, opts.channel
+        "ok        {wf_summary} configured for {platform_summary} {} ({repo}, kind={kind}, account={acc_name})",
+        opts.channel
     );
-    println!("next      commit and push {wf_file}, then dispatch the workflow on GitHub");
+    println!("next      commit and push {wf_summary}, then dispatch the workflow on GitHub");
     Ok(())
 }
 
@@ -252,7 +285,7 @@ fn run_legacy_cert_setup(
     layout: &config::RepoLayout,
     repo: &str,
     kind: Kind,
-    platform: Platform,
+    platforms: &[Platform],
     channel: Channel,
     cert_arg: PathBuf,
     password_stdin: bool,
@@ -287,20 +320,28 @@ fn run_legacy_cert_setup(
 
     configure_notary(repo, channel, apple_id, api_key, api_issuer)?;
 
-    if platform == Platform::MacOs && channel == Channel::AppStore {
-        write_app_store_entitlements(&layout.app_dir, &info.team_id, &resolved.bundle_id)?;
+    let mut wf_files = Vec::with_capacity(platforms.len());
+    for &platform in platforms {
+        if platform == Platform::MacOs && channel == Channel::AppStore {
+            write_app_store_entitlements(&layout.app_dir, &info.team_id, &resolved.bundle_id)?;
+        }
+        let wf_file = write_workflow(
+            &layout.repo_root,
+            platform,
+            kind,
+            channel,
+            layout.app_rel.as_deref(),
+            false,
+        )?;
+        wf_files.push(wf_file);
     }
-    let wf_file = write_workflow(
-        &layout.repo_root,
-        platform,
-        kind,
-        channel,
-        layout.app_rel.as_deref(),
-        false,
-    )?;
 
-    println!("ok        {wf_file} configured for {platform} {channel} ({repo}, kind={kind})");
-    println!("next      commit and push {wf_file}, then dispatch the workflow on GitHub");
+    let wf_summary = wf_files.join(", ");
+    let platform_summary = policy::format_platforms(platforms);
+    println!(
+        "ok        {wf_summary} configured for {platform_summary} {channel} ({repo}, kind={kind})"
+    );
+    println!("next      commit and push {wf_summary}, then dispatch the workflow on GitHub");
     Ok(())
 }
 

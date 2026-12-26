@@ -19,7 +19,7 @@ use crate::vault::{Vault, VaultProfile, VaultProfileMeta};
 pub struct SyncOptions {
     pub account: Option<String>,
     pub dir: Option<std::path::PathBuf>,
-    pub platform: Platform,
+    pub platforms: Vec<Platform>,
     pub channel: Channel,
     pub bundle_id: Option<String>,
     pub app_name: Option<String>,
@@ -43,7 +43,10 @@ enum SyncProfileOutcome {
     MissingEntitlements(ProfileEntitlementIssue),
 }
 
-pub fn list(account_name: Option<&str>, platform_filter: Option<Platform>) -> Result<()> {
+pub fn list(account_name: Option<&str>, platform_filter: Option<Vec<Platform>>) -> Result<()> {
+    let platform_filter = platform_filter
+        .map(policy::normalize_platforms)
+        .filter(|ps| !ps.is_empty());
     let (acc_name, vault) = account::open_vault(account_name)?;
     let asc = vault.asc_client()?;
     let vault_profiles = vault.list_profiles()?;
@@ -55,7 +58,8 @@ pub fn list(account_name: Option<&str>, platform_filter: Option<Platform>) -> Re
         .iter()
         .filter(|p| {
             platform_filter
-                .map(|pf| p.meta.platform == pf.as_str())
+                .as_ref()
+                .map(|pf| pf.iter().any(|plat| p.meta.platform == plat.as_str()))
                 .unwrap_or(true)
         })
         .collect();
@@ -91,10 +95,13 @@ pub fn list(account_name: Option<&str>, platform_filter: Option<Platform>) -> Re
         println!("  (none)");
     } else {
         for ap in &asc_profiles {
-            if let Some(pf) = platform_filter {
+            if let Some(pf) = platform_filter.as_ref() {
                 let is_ios = ap.profile_type.starts_with("IOS_");
                 let is_mac = ap.profile_type.starts_with("MAC_");
-                if (pf == Platform::Ios && !is_ios) || (pf == Platform::MacOs && !is_mac) {
+                let matches = pf.iter().any(|plat| {
+                    (*plat == Platform::Ios && is_ios) || (*plat == Platform::MacOs && is_mac)
+                });
+                if !matches {
                     continue;
                 }
             }
@@ -113,26 +120,45 @@ pub fn list(account_name: Option<&str>, platform_filter: Option<Platform>) -> Re
 }
 
 pub fn sync(opts: SyncOptions) -> Result<()> {
+    let platforms = policy::normalize_platforms(opts.platforms);
+    if platforms.is_empty() {
+        bail!("at least one --platform must be specified");
+    }
+
     let (_acc_name, vault) = account::open_vault(opts.account.as_deref())?;
     let manifest = vault.read_manifest()?;
     let asc = vault.asc_client()?;
 
-    let synced_profiles = match opts.bundle_id {
+    let synced_profiles: Vec<(Platform, VaultProfile)> = match opts.bundle_id {
         Some(bid) => {
+            for &platform in &platforms {
+                let needs_direct =
+                    platform == Platform::MacOs && opts.channel == Channel::DeveloperId;
+                if policy::profile_type_for(platform, opts.channel, needs_direct).is_none() {
+                    bail!(
+                        "platform `{platform}` with channel `{}` does not use a provisioning profile",
+                        opts.channel
+                    );
+                }
+            }
             let name = opts.app_name.unwrap_or_else(|| bid.clone());
-            let p = ensure_profile_in_vault_detailed(
-                &vault,
-                &asc,
-                opts.platform,
-                opts.channel,
-                &bid,
-                &name,
-                None,
-                opts.platform == Platform::MacOs && opts.channel == Channel::DeveloperId,
-                opts.create_cert,
-                opts.force,
-            )?;
-            vec![p]
+            let mut out = Vec::with_capacity(platforms.len());
+            for &platform in &platforms {
+                let p = ensure_profile_in_vault_detailed(
+                    &vault,
+                    &asc,
+                    platform,
+                    opts.channel,
+                    &bid,
+                    &name,
+                    None,
+                    platform == Platform::MacOs && opts.channel == Channel::DeveloperId,
+                    opts.create_cert,
+                    opts.force,
+                )?;
+                out.push((platform, p));
+            }
+            out
         }
         None => {
             let cwd = env::current_dir()?;
@@ -146,28 +172,36 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
                 cfg.product_name = override_name;
             }
             let project_manifest = ProjectManifest::load(&layout.app_dir)?;
-            let profiles = ensure_all_profiles_in_vault(
-                &vault,
-                &asc,
-                opts.platform,
-                opts.channel,
-                &cfg,
-                &project_manifest,
-                opts.create_cert,
-                opts.force,
-            )?;
-            if profiles.is_empty() {
-                bail!(
-                    "platform `{}` with channel `{}` does not require a provisioning profile for this project",
-                    opts.platform,
-                    opts.channel
-                );
+            let needs_direct = project_manifest.needs_direct_profile();
+            for &platform in &platforms {
+                if policy::profile_type_for(platform, opts.channel, needs_direct).is_none() {
+                    bail!(
+                        "platform `{platform}` with channel `{}` does not require a provisioning profile for this project",
+                        opts.channel
+                    );
+                }
             }
-            profiles
+            let mut out = Vec::new();
+            for &platform in &platforms {
+                let profiles = ensure_all_profiles_in_vault(
+                    &vault,
+                    &asc,
+                    platform,
+                    opts.channel,
+                    &cfg,
+                    &project_manifest,
+                    opts.create_cert,
+                    opts.force,
+                )?;
+                for p in profiles {
+                    out.push((platform, p));
+                }
+            }
+            out
         }
     };
 
-    for profile in &synced_profiles {
+    for (platform, profile) in &synced_profiles {
         println!(
             "profile   {:<6} {:<12} {}  uuid={}  ok",
             profile.meta.platform, profile.meta.channel, profile.meta.bundle_id, profile.meta.uuid
@@ -177,7 +211,7 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
             let installed = macos::install_profile_to_xcode(
                 &profile.profile_path,
                 &profile.meta.uuid,
-                opts.platform.profile_extension(),
+                platform.profile_extension(),
             )?;
             for path in installed {
                 println!("installed {}", path.display());

@@ -122,6 +122,40 @@ pub fn secrets_for_role(role: CertRole) -> Option<(&'static str, &'static str)> 
     }
 }
 
+pub fn normalize_platforms(platforms: Vec<Platform>) -> Vec<Platform> {
+    let mut out = Vec::with_capacity(platforms.len());
+    for platform in platforms {
+        if !out.contains(&platform) {
+            out.push(platform);
+        }
+    }
+    out
+}
+
+pub fn format_platforms(platforms: &[Platform]) -> String {
+    platforms
+        .iter()
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn validate_ship_channel(platform: Platform, channel: Channel) -> anyhow::Result<()> {
+    match (platform, channel) {
+        (Platform::Ios, Channel::DeveloperId) => {
+            anyhow::bail!(
+                "iOS does not support the `developer-id` channel; use `app-store`, `adhoc`, or `development`"
+            )
+        }
+        (Platform::MacOs, Channel::Adhoc) => {
+            anyhow::bail!(
+                "macOS does not support the `adhoc` channel; use `developer-id` or `app-store`"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn ci_supports(platform: Platform, channel: Channel) -> bool {
     matches!(
         (platform, channel),
@@ -152,6 +186,22 @@ pub fn required_cert_roles(platform: Platform, channel: Channel) -> Vec<CertRole
         (Platform::Ios, Channel::Development) => vec![CertRole::AppleDevelopment],
         (Platform::Ios, Channel::DeveloperId) => Vec::new(),
     }
+}
+
+/// All unique certificate roles required across `platforms` for `channel`, preserving order.
+pub fn required_cert_roles_for_platforms(
+    platforms: &[Platform],
+    channel: Channel,
+) -> Vec<CertRole> {
+    let mut roles = Vec::new();
+    for &platform in platforms {
+        for role in required_cert_roles(platform, channel) {
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+    }
+    roles
 }
 
 #[allow(dead_code)]
@@ -278,5 +328,49 @@ mod tests {
         );
         assert!(cert_matching_channel(Channel::AppStore, &[did]).is_none());
         assert!(cert_matching_channel(Channel::DeveloperId, &[dist]).is_none());
+    }
+
+    #[test]
+    fn normalize_platforms_dedups_and_preserves_order() {
+        assert_eq!(
+            normalize_platforms(vec![Platform::MacOs, Platform::Ios, Platform::MacOs]),
+            vec![Platform::MacOs, Platform::Ios]
+        );
+        assert_eq!(
+            normalize_platforms(vec![Platform::Ios, Platform::MacOs, Platform::Ios]),
+            vec![Platform::Ios, Platform::MacOs]
+        );
+        assert_eq!(
+            format_platforms(&[Platform::MacOs, Platform::Ios]),
+            "macos,ios"
+        );
+    }
+
+    #[test]
+    fn required_cert_roles_deduplicates_across_platforms() {
+        assert_eq!(
+            required_cert_roles_for_platforms(&[Platform::MacOs, Platform::Ios], Channel::AppStore),
+            vec![
+                CertRole::AppleDistribution,
+                CertRole::MacInstallerDistribution,
+            ]
+        );
+        assert_eq!(
+            required_cert_roles_for_platforms(&[Platform::Ios, Platform::MacOs], Channel::AppStore),
+            vec![
+                CertRole::AppleDistribution,
+                CertRole::MacInstallerDistribution,
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_ship_channel_rejects_unsupported_combinations() {
+        assert!(validate_ship_channel(Platform::MacOs, Channel::AppStore).is_ok());
+        assert!(validate_ship_channel(Platform::Ios, Channel::AppStore).is_ok());
+        assert!(validate_ship_channel(Platform::MacOs, Channel::DeveloperId).is_ok());
+        assert!(validate_ship_channel(Platform::Ios, Channel::Adhoc).is_ok());
+        assert!(validate_ship_channel(Platform::Ios, Channel::DeveloperId).is_err());
+        assert!(validate_ship_channel(Platform::MacOs, Channel::Adhoc).is_err());
     }
 }

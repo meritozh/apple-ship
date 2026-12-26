@@ -36,10 +36,10 @@ apple-ship account add personal --vault git@github.com:you/apple-ship-vault.git
 Run inside your app repo (certs, devices, and profiles are synced automatically):
 
 ```bash
-apple-ship dev                                              # run with hot reload
-apple-ship deploy                                           # build, sign & run on connected iOS device (--platform macos for Mac)
-apple-ship ship --platform macos --channel developer-id     # build, sign & package locally
-apple-ship ship --platform ios --channel app-store --upload # build, sign & upload to TestFlight / App Store
+apple-ship dev                                                    # run with hot reload
+apple-ship deploy                                                 # build, sign & run on connected iOS device (--platform macos,ios for both)
+apple-ship ship --platform macos --channel developer-id           # build, sign & package locally
+apple-ship ship --platform macos,ios --channel app-store --upload # build, sign & upload both platforms to TestFlight / App Store
 ```
 
 ### 3. Ship via GitHub Actions

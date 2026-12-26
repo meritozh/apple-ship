@@ -83,7 +83,7 @@ pub fn run() -> Result<()> {
             } => profile::sync(profile::SyncOptions {
                 account: global_account,
                 dir: global_dir,
-                platform,
+                platforms: platform,
                 channel,
                 bundle_id,
                 app_name: name,
@@ -112,7 +112,7 @@ pub fn run() -> Result<()> {
         } => deploy::run(deploy::DeployOptions {
             account: global_account,
             dir: global_dir,
-            platform,
+            platforms: platform,
             device_query: device,
             kind,
             no_launch,
@@ -128,7 +128,7 @@ pub fn run() -> Result<()> {
         } => ship::run(ship::ShipOptions {
             account: global_account,
             dir: global_dir,
-            platform,
+            platforms: platform,
             channel,
             kind,
             upload,
@@ -151,7 +151,7 @@ pub fn run() -> Result<()> {
         } => setup::run(setup::Options {
             account: global_account,
             dir: global_dir,
-            platform,
+            platforms: platform,
             channel,
             cert,
             vault_key,
@@ -247,9 +247,9 @@ enum Commands {
     },
     /// Build, sign, install, and launch directly on a connected physical device (iOS or macOS)
     Deploy {
-        /// Target platform (ios or macos)
-        #[arg(long, value_enum, default_value_t = Platform::Ios)]
-        platform: Platform,
+        /// Target platform (ios or macos; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::Ios])]
+        platform: Vec<Platform>,
         /// Target iOS device name, UDID, or CoreDevice identifier (auto-selected if omitted)
         #[arg(long)]
         device: Option<String>,
@@ -262,9 +262,9 @@ enum Commands {
     },
     /// Build, sign, package, and optionally upload/notarize locally using the vault
     Ship {
-        /// Target platform (macos or ios)
-        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
-        platform: Platform,
+        /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
+        platform: Vec<Platform>,
         /// Signing channel (developer-id, app-store, adhoc, development)
         #[arg(long, value_enum)]
         channel: Channel,
@@ -286,9 +286,9 @@ enum Commands {
     },
     /// Configure this repository's GitHub Actions shipping workflow
     Setup {
-        /// Target platform (macos or ios)
-        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
-        platform: Platform,
+        /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
+        platform: Vec<Platform>,
         /// Signing channel (developer-id, app-store, adhoc)
         #[arg(long, value_enum)]
         channel: Channel,
@@ -322,9 +322,9 @@ enum Commands {
     },
     /// Regenerate shipping workflow without re-uploading secrets
     Refresh {
-        /// Target platform (macos or ios)
-        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
-        platform: Platform,
+        /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
+        platform: Vec<Platform>,
         /// Skip auto-detect and configure workflow for this kind
         #[arg(long, value_enum)]
         kind: Option<Kind>,
@@ -342,9 +342,9 @@ enum Commands {
     },
     /// Build, sign, notarize, or upload to App Store Connect. Only runs on GitHub Actions.
     Ci {
-        /// Target platform (macos or ios)
-        #[arg(long, value_enum, default_value_t = Platform::MacOs)]
-        platform: Platform,
+        /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
+        platform: Vec<Platform>,
         #[arg(long, value_enum)]
         channel: Channel,
         /// Skip auto-detect and build for this kind
@@ -458,15 +458,15 @@ enum DeviceCommands {
 enum ProfileCommands {
     /// List provisioning profiles in the vault and App Store Connect
     List {
-        /// Filter by platform
-        #[arg(long, value_enum)]
-        platform: Option<Platform>,
+        /// Filter by platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',')]
+        platform: Option<Vec<Platform>>,
     },
     /// Ensure Bundle ID and provisioning profile exist and are up to date in the vault
     Sync {
-        /// Target platform (macos or ios)
-        #[arg(long, value_enum)]
-        platform: Platform,
+        /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',', required = true)]
+        platform: Vec<Platform>,
         /// Profile channel (development, adhoc, app-store)
         #[arg(long, value_enum)]
         channel: Channel,
@@ -515,7 +515,14 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Ship { bump_build, .. } => assert!(bump_build),
+            Commands::Ship {
+                platform,
+                bump_build,
+                ..
+            } => {
+                assert_eq!(platform, vec![Platform::Ios]);
+                assert!(bump_build);
+            }
             _ => panic!("expected Ship command"),
         }
 
@@ -533,5 +540,157 @@ mod tests {
             Commands::Ship { bump_build, .. } => assert!(bump_build),
             _ => panic!("expected Ship command"),
         }
+    }
+
+    #[test]
+    fn parses_comma_separated_platforms_across_commands() {
+        let cli = Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform=macos,ios",
+            "--channel",
+            "app-store",
+            "--upload",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Ship { platform, .. } => {
+                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+            }
+            _ => panic!("expected Ship command"),
+        }
+
+        let cli = Cli::try_parse_from(["apple-ship", "deploy", "--platform=ios,macos"]).unwrap();
+        match cli.command {
+            Commands::Deploy { platform, .. } => {
+                assert_eq!(platform, vec![Platform::Ios, Platform::MacOs]);
+            }
+            _ => panic!("expected Deploy command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "apple-ship",
+            "setup",
+            "--platform",
+            "macos,ios",
+            "--channel",
+            "app-store",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Setup { platform, .. } => {
+                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+            }
+            _ => panic!("expected Setup command"),
+        }
+
+        let cli = Cli::try_parse_from(["apple-ship", "refresh", "--platform=macos,ios"]).unwrap();
+        match cli.command {
+            Commands::Refresh { platform, .. } => {
+                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+            }
+            _ => panic!("expected Refresh command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "apple-ship",
+            "ci",
+            "--platform=macos,ios",
+            "--channel",
+            "app-store",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Ci { platform, .. } => {
+                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+            }
+            _ => panic!("expected Ci command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "apple-ship",
+            "profile",
+            "sync",
+            "--platform=macos,ios",
+            "--channel",
+            "app-store",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Profile {
+                command: ProfileCommands::Sync { platform, .. },
+            } => {
+                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+            }
+            _ => panic!("expected Profile Sync command"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["apple-ship", "profile", "list", "--platform=macos,ios"]).unwrap();
+        match cli.command {
+            Commands::Profile {
+                command: ProfileCommands::List { platform },
+            } => {
+                assert_eq!(platform, Some(vec![Platform::MacOs, Platform::Ios]));
+            }
+            _ => panic!("expected Profile List command"),
+        }
+    }
+
+    #[test]
+    fn default_platforms_and_repeated_flags_work() {
+        let ship_default =
+            Cli::try_parse_from(["apple-ship", "ship", "--channel", "developer-id"]).unwrap();
+        match ship_default.command {
+            Commands::Ship { platform, .. } => assert_eq!(platform, vec![Platform::MacOs]),
+            _ => panic!("expected Ship command"),
+        }
+
+        let deploy_default = Cli::try_parse_from(["apple-ship", "deploy"]).unwrap();
+        match deploy_default.command {
+            Commands::Deploy { platform, .. } => assert_eq!(platform, vec![Platform::Ios]),
+            _ => panic!("expected Deploy command"),
+        }
+
+        let repeated = Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform",
+            "macos",
+            "--platform",
+            "ios",
+            "--channel",
+            "app-store",
+        ])
+        .unwrap();
+        match repeated.command {
+            Commands::Ship { platform, .. } => {
+                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+            }
+            _ => panic!("expected Ship command"),
+        }
+
+        // profile sync still requires --platform
+        assert!(
+            Cli::try_parse_from(["apple-ship", "profile", "sync", "--channel", "app-store"])
+                .is_err()
+        );
+        // invalid / empty --platform values are rejected
+        assert!(Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform=",
+            "--channel",
+            "app-store"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform=macos,invalid",
+            "--channel",
+            "app-store"
+        ])
+        .is_err());
     }
 }
